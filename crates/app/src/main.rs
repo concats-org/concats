@@ -830,10 +830,10 @@ impl App {
         }
     }
 
-    /// Notifications clicked since the last signal: each one's window over
-    /// the app's others (a level change and back puts it at the front of the
-    /// normal level), and its terminal shown. The click itself brought the app
-    /// forward, which is all a terminal closed since gets.
+    /// Notifications clicked since the last signal: each one's window focused,
+    /// on whatever Space it is (full screen too), and its terminal shown. The
+    /// click itself brought the app forward, which is all a terminal closed
+    /// since gets.
     // NOTE: split out of handle_signal, which clippy holds to its complexity limit.
     fn show_notified(&mut self, cx: &mut Cx) {
         let clicked = terminal::bell::take_clicked().into_iter();
@@ -842,9 +842,7 @@ impl App {
                 continue;
             };
             if let Some(id) = window.window.as_window().window_id() {
-                cx.push_unique_platform_op(CxOsOp::Deminiaturize(id));
-                cx.push_unique_platform_op(CxOsOp::SetTopmost(id, true));
-                cx.push_unique_platform_op(CxOsOp::SetTopmost(id, false));
+                cx.push_unique_platform_op(CxOsOp::FocusWindow(id));
             }
             if let Some(mut pane) = window.pane(cx).borrow_mut::<ReviewPane>() {
                 pane.show_notified(cx, session.tab);
