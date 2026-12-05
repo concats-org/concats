@@ -30,7 +30,8 @@ impl crate::Agent for AmpAgent {
                 "session.start" => Ok(HandlerAction::SessionStarted),
                 "agent.start" => Ok(HandlerAction::PromptSubmitted),
                 "agent.end" => Ok(HandlerAction::Stop),
-                "tool.result" | "tool.call" => Ok(HandlerAction::Ignore),
+                "tool.result" => Ok(HandlerAction::ToolUsed),
+                "tool.call" => Ok(HandlerAction::Ignore),
                 _ => Err(Error::session(format!("unknown Amp hook event: {event}"))),
             },
         )

@@ -13,6 +13,7 @@ name = "concats_hooks"
 path = "src/lib.rs"
 
 [dependencies]
+concats_config = { workspace = true }
 concats_core = { workspace = true }
 concats_message = { workspace = true }
 dirs = { workspace = true }

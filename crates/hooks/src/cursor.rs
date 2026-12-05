@@ -26,7 +26,7 @@ impl crate::Agent for CursorAgent {
             event,
             payload_json,
             |event| match event {
-                "afterFileEdit" => Ok(HandlerAction::Ignore),
+                "afterFileEdit" => Ok(HandlerAction::ToolUsed),
                 "beforeSubmitPrompt" => Ok(HandlerAction::PromptSubmitted),
                 _ => Err(Error::session(format!(
                     "unknown Cursor hook event: {event}"

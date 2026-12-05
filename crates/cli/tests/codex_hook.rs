@@ -109,6 +109,12 @@ fn records_codex_turns_from_a_linked_worktree() {
         assert_eq!(turns[0].entries().len(), if id == "first" { 2 } else { 1 });
         assert_eq!(turns[0].has_response(), id == "first");
     }
+    let first_id: concats_core::SessionId = "first".parse().unwrap();
+    assert!(
+        concats_core::evidence::latest(&repo, &first_id)
+            .unwrap()
+            .is_some()
+    );
     let snapshots = repo
         .references()
         .unwrap()

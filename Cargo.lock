@@ -739,6 +739,7 @@ dependencies = [
 name = "concats-hooks"
 version = "0.0.0"
 dependencies = [
+ "concats-config",
  "concats-core",
  "concats-fixture",
  "concats-message",
