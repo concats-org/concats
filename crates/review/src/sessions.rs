@@ -646,6 +646,24 @@ fn turn_rows(
                 }
                 rows.extend(low.prose(format!("{turn}/prompt/{i}"), md));
             }
+            TurnEntryKind::Thought { text } => {
+                rows.extend(low.prose(
+                    format!("{turn}/thought/{i}"),
+                    format!("**Thought**\n\n{}\n", text.trim()),
+                ));
+            }
+            TurnEntryKind::ToolCall(call) => {
+                let mut md = format!("**Tool** `{}`", call.kind);
+                if let Some(target) = call.target.as_deref().filter(|t| !t.is_empty()) {
+                    // NOTE: double backticks so a command's own backticks stay inside the span.
+                    md.push_str(&format!(" `` {target} ``"));
+                }
+                if let Some(code) = call.exit_code {
+                    md.push_str(&format!(" (exit {code})"));
+                }
+                md.push('\n');
+                rows.extend(low.prose(format!("{turn}/tool/{i}"), md));
+            }
             TurnEntryKind::Response { text } => {
                 rows.extend(low.prose(
                     format!("{turn}/response/{i}"),
