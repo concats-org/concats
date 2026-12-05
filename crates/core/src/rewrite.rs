@@ -1,9 +1,9 @@
-//! Rebase-aware rewriting of session chains.
+//! Rebase-aware rewriting of session and evidence chains.
 //!
 //! When branch history is rewritten (`git rebase`, `git commit --amend`), turn
-//! commits whose parents referenced the old SHAs are left anchored to orphans.
-//! [`apply`] mirrors the rewrite onto `refs/agent/sessions/*` so the graph
-//! stays connected to the live branch.
+//! and evidence commits whose parents referenced the old SHAs are left anchored
+//! to orphans. [`apply`] mirrors the rewrite onto `refs/agent/sessions/*` and
+//! `refs/agent/evidence/*` so both graphs stay connected to the live branch.
 
 use std::{
     collections::HashMap,
@@ -13,8 +13,9 @@ use std::{
 
 use crate::{
     error::{Error, Result},
+    evidence,
     session::{self, Session},
-    turn::{self, Turn},
+    turn,
 };
 
 /// A single ref update performed during [`apply`].
@@ -25,13 +26,14 @@ pub struct UpdatedRef {
     pub new_tip: gix::ObjectId,
 }
 
-/// A turn whose parents include commits missing from the rewrite map.
+/// A turn or evidence commit whose parents include commits missing from the
+/// rewrite map.
 ///
 /// Typically an interactive rebase that dropped a commit outright: the anchor
-/// has no replacement, so the turn keeps pointing at the orphaned commit.
+/// has no replacement, so the commit keeps pointing at the orphaned commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DroppedAnchor {
-    pub turn: gix::ObjectId,
+    pub commit: gix::ObjectId,
     pub parent: gix::ObjectId,
 }
 
@@ -39,20 +41,21 @@ pub struct DroppedAnchor {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RewriteReport {
     pub sessions: Vec<UpdatedRef>,
+    pub evidence: Vec<UpdatedRef>,
     pub dropped_anchors: Vec<DroppedAnchor>,
 }
 
-/// Apply a commit rewrite map to every session ref.
+/// Apply a commit rewrite map to every session and evidence ref.
 ///
-/// The map is typically produced by a `post-rewrite` git hook. Each session's
-/// turns are reconstructed base-to-tip so downstream turns see the new parent 0
-/// from the previous turn in the same pass. Trees, authors, committers, and
-/// commit messages are preserved verbatim; only parents are remapped.
+/// The map is typically produced by a `post-rewrite` git hook. Each chain is
+/// reconstructed base-to-tip so downstream commits see updated parents from
+/// earlier commits in the same pass. Evidence commits also refresh their
+/// `Turn:` trailer when the referenced turn commit was rewritten.
 ///
 /// # Errors
 ///
-/// Returns an error if session refs cannot be enumerated, commits cannot be
-/// loaded or written, or ref updates fail.
+/// Returns an error if refs cannot be enumerated, commits cannot be loaded or
+/// written, or ref updates fail.
 pub fn apply<S: BuildHasher>(
     repo: &Rc<gix::Repository>,
     initial: &HashMap<gix::ObjectId, gix::ObjectId, S>,
@@ -67,6 +70,10 @@ pub fn apply<S: BuildHasher>(
 
     for session in session::list(repo)? {
         rewrite_session(&session, &mut map, &mut report)?;
+    }
+
+    for session_id in evidence::list_sessions(repo)? {
+        rewrite_evidence(repo, &session_id, &mut map, &mut report)?;
     }
 
     Ok(report)
@@ -107,9 +114,9 @@ fn rewrite_session(
         } else {
             &original_parents[1..]
         };
-        record_dropped(turn, anchor_parents, map, report);
+        record_dropped(turn.oid, anchor_parents, map, report);
 
-        let new_oid = write_with_parents(repo, &commit, &new_parents)?;
+        let new_oid = write_rewritten(repo, &commit, &new_parents, None)?;
         map.insert(turn.oid, new_oid);
         new_tip = new_oid;
         changed = true;
@@ -136,10 +143,94 @@ fn rewrite_session(
     Ok(())
 }
 
-fn write_with_parents(
+fn rewrite_evidence(
+    repo: &gix::Repository,
+    session_id: &concats_message::SessionId,
+    map: &mut HashMap<gix::ObjectId, gix::ObjectId>,
+    report: &mut RewriteReport,
+) -> Result<()> {
+    let entries = evidence::list(repo, session_id)?;
+    let Some(original_tip) = entries.last().map(|entry| entry.oid) else {
+        return Ok(());
+    };
+
+    let mut new_tip = original_tip;
+    let mut changed = false;
+
+    for (i, entry) in entries.iter().enumerate() {
+        let commit = repo.find_commit(entry.oid).map_err(Error::git)?;
+        let original_parents: Vec<gix::ObjectId> =
+            commit.parent_ids().map(gix::Id::detach).collect();
+        let new_parents: Vec<gix::ObjectId> = original_parents
+            .iter()
+            .map(|parent| map.get(parent).copied().unwrap_or(*parent))
+            .collect();
+        let new_message = remapped_evidence_message(entry.message(), map)?;
+
+        if new_parents == original_parents && new_message.is_none() {
+            new_tip = entry.oid;
+            continue;
+        }
+
+        let anchor_parents = if i == 0 {
+            &original_parents[..]
+        } else {
+            &original_parents[1..]
+        };
+        record_dropped(entry.oid, anchor_parents, map, report);
+
+        let new_oid = write_rewritten(repo, &commit, &new_parents, new_message.as_deref())?;
+        map.insert(entry.oid, new_oid);
+        new_tip = new_oid;
+        changed = true;
+    }
+
+    if !changed {
+        return Ok(());
+    }
+
+    let ref_name = evidence::ref_name(session_id);
+    repo.reference(
+        ref_name.as_str(),
+        new_tip,
+        gix::refs::transaction::PreviousValue::Any,
+        "concats rewrite: post-rewrite",
+    )
+    .map_err(Error::git)?;
+    report.evidence.push(UpdatedRef {
+        name: ref_name,
+        old_tip: original_tip,
+        new_tip,
+    });
+
+    Ok(())
+}
+
+fn remapped_evidence_message(
+    message: &concats_message::Evidence,
+    map: &HashMap<gix::ObjectId, gix::ObjectId>,
+) -> Result<Option<String>> {
+    let Some(turn_hex) = message.turn_oid() else {
+        return Ok(None);
+    };
+    let Ok(old_turn) = gix::ObjectId::from_hex(turn_hex.as_bytes()) else {
+        return Ok(None);
+    };
+    let Some(&new_turn) = map.get(&old_turn) else {
+        return Ok(None);
+    };
+    if new_turn == old_turn {
+        return Ok(None);
+    }
+    let updated = message.clone().with_turn_oid(new_turn.to_string())?;
+    Ok(Some(updated.to_string()))
+}
+
+fn write_rewritten(
     repo: &gix::Repository,
     commit: &gix::Commit<'_>,
     parents: &[gix::ObjectId],
+    message_override: Option<&str>,
 ) -> Result<gix::ObjectId> {
     let mut owned = commit
         .decode()
@@ -147,12 +238,15 @@ fn write_with_parents(
         .to_owned()
         .map_err(Error::git)?;
     owned.parents = parents.iter().copied().collect();
+    if let Some(message) = message_override {
+        owned.message = message.into();
+    }
     let oid = repo.write_object(&owned).map_err(Error::git)?.detach();
     Ok(oid)
 }
 
 fn record_dropped(
-    turn: &Turn,
+    commit_oid: gix::ObjectId,
     parents: &[gix::ObjectId],
     map: &HashMap<gix::ObjectId, gix::ObjectId>,
     report: &mut RewriteReport,
@@ -161,11 +255,11 @@ fn record_dropped(
         if map.contains_key(parent) {
             continue;
         }
-        // NOTE: The parent was not in the rewrite map. When the turn is still
+        // NOTE: The parent was not in the rewrite map. When the commit is still
         // being rewritten (because another parent was remapped), surface this
         // parent as a potentially-dropped anchor so callers can warn the user.
         report.dropped_anchors.push(DroppedAnchor {
-            turn: turn.oid,
+            commit: commit_oid,
             parent: *parent,
         });
     }
