@@ -693,6 +693,7 @@ version = "0.0.0"
 dependencies = [
  "concats-fixture",
  "concats-message",
+ "dirs",
  "gix",
  "ignore",
  "miette",

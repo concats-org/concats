@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::error::{Error, Result};
@@ -27,6 +29,24 @@ pub(crate) fn resolve_ref<'repo>(
     let mut reference = repo.find_reference(ref_name).ok()?;
     let id = reference.peel_to_id().ok()?;
     repo.find_commit(id).ok()
+}
+
+/// The commits in `base..head`: reachable from `head` but not from `base`, or
+/// `head` alone when the two are equal.
+pub(crate) fn range_commits(
+    repo: &gix::Repository,
+    base: gix::ObjectId,
+    head: gix::ObjectId,
+) -> Result<HashSet<gix::ObjectId>> {
+    if base == head {
+        return Ok(HashSet::from([head]));
+    }
+    repo.rev_walk([head])
+        .with_hidden([base])
+        .all()
+        .map_err(Error::git)?
+        .map(|info| info.map(|info| info.id).map_err(Error::git))
+        .collect()
 }
 
 /// Return whether `ancestor` is reachable from `tip` (inclusive).

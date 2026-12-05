@@ -330,10 +330,18 @@ fn run_rewrite(_kind: Option<&str>, workspace: Option<PathBuf>) -> miette::Resul
             update.new_tip.to_hex_with_len(7),
         );
     }
+    for update in &report.evidence {
+        eprintln!(
+            "rewrote {} ({} -> {})",
+            update.name,
+            update.old_tip.to_hex_with_len(7),
+            update.new_tip.to_hex_with_len(7),
+        );
+    }
     for dropped in &report.dropped_anchors {
         eprintln!(
-            "warning: turn {} still anchors on orphaned commit {}",
-            dropped.turn.to_hex_with_len(7),
+            "warning: {} still anchors on orphaned commit {}",
+            dropped.commit.to_hex_with_len(7),
             dropped.parent.to_hex_with_len(7),
         );
     }
