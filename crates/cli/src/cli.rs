@@ -49,6 +49,38 @@ pub enum Commands {
         workspace: Option<PathBuf>,
     },
 
+    /// Show, rebuild, or verify CAFE(S) review evidence for a session, commit, or range.
+    Evidence {
+        /// Session ID, commit, branch, or `base..head` range (defaults to HEAD).
+        #[arg(name = "ref")]
+        target: Option<String>,
+
+        /// Re-extract and update refs/agent/evidence/<session-id> from stored transcripts.
+        #[arg(long)]
+        rebuild: bool,
+
+        /// Diff base commit/ref used with --rebuild for branch/PR scope checks.
+        #[arg(long)]
+        base: Option<String>,
+
+        /// Check that every [step] citation exists in refs/agent/sessions/<session-id>
+        /// (quotes are checked when evidence is written).
+        #[arg(long)]
+        verify: bool,
+
+        /// Output PR-comment Markdown instead of plain text.
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+
+        /// Workspace root directory (defaults to current directory).
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+    },
+
     /// Rewrite session refs in response to a git post-rewrite hook.
     ///
     /// Reads `<old> <new>` pairs from stdin and updates every affected ref

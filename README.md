@@ -7,7 +7,9 @@ When you pair with a coworker — whiteboarding an approach, talking through tra
 
 An increasing share of that work now happens in conversations with AI. One describes a problem, iterates on an approach, arrives at a solution but then the conversation goes into the void. The code lands in a commit, but the thinking behind it is lost. But it belongs to the code, not the chat log.
 
-Software engineering was always more than syntax. In a world where more of the writing-code part is handled by AI, the thinking matters *more*, not less — and right now, we're losing most of it. This is an attempt to fix that. Concats records agent sessions — prompts, responses, and repository state at each step — and stores them as part of the project's history, where they can be reviewed, learned from, and built upon.
+Software engineering was always more than syntax. In a world where more of the writing-code part is handled by AI, the thinking matters *more*, not less — and right now, we're losing most of it. This is an attempt to fix that. Concats records agent sessions — prompts, reasoning, tool calls, and responses — and stores them as part of the project's history, where they can be reviewed, learned from, and built upon.
+
+Alongside each session, Concats extracts redacted **CAFE(S) review evidence** (per [arXiv:2611.40622](https://arxiv.org/abs/2611.40622)) onto a separate ref that can be pushed without the full transcript.
 
 ## Getting Started
 
@@ -27,17 +29,20 @@ The link follows the app, so the command and the app it talks to never
 drift apart. `cargo install --path crates/cli --features review` is for
 working on Concats itself.
 
-### Claude Code Hooks
+### Agent Hooks
 
-If you're already using [Claude Code](https://docs.anthropic.com/en/docs/claude-code), the fastest way to start is via hooks:
+Initialize Concats in a Git repository to install hooks for detected coding agents and the `post-rewrite` Git hook (so rebases and amends keep session and evidence refs anchored):
 
 ```sh
-concats hooks install
+concats init
 ```
 
-This registers Concats with Claude Code's hook system. From here on, every session is recorded automatically: the prompt and the response at each step. Just use Claude Code as you normally would.
+Or manage individual agents explicitly:
 
-> **Note:** This currently overrides existing hook settings in `.claude/settings.json`.
+```sh
+concats hooks install claude codex
+concats hooks status
+```
 
 ### Codex Hooks
 
@@ -47,8 +52,9 @@ concats hooks install codex --global
 
 This installs two lifecycle hooks in `$CODEX_HOME/config.toml`
 (default: `~/.codex/config.toml`): `UserPromptSubmit` records the prompt and
-`Stop` records the final assistant response. Sessions use Codex's session ID,
-so separate agents keep separate conversations even when they share a worktree.
+`Stop` records the turn's reasoning, tool calls, and response, then writes its
+evidence. Sessions use Codex's session ID, so separate agents keep separate
+conversations even when they share a worktree.
 Existing hooks and notification commands, including Computer Use's `notify`, are
 preserved. Older Concats notification entries are removed when installing.
 Unless you have picked one, it also sets `[tui] notification_method = "osc9"`:
@@ -62,26 +68,53 @@ In the app, the Sessions tab shows the turns recorded with one of the range's
 commits checked out, each followed by that commit. The CLI lists them with
 `concats turns --base <BASE> --head <HEAD>` when built with `--features review`.
 
-### Terminal Interface (ACP)
-
-Concats also ships a terminal UI that connects to agents via the [Agent Client Protocol](https://agentclientprotocol.com):
-
-```sh
-concats run
-```
-
-This gives you an interactive session with an agent while recording everything in the background. You can also browse past sessions, inspect individual turns, and fork from any point to try a different approach.
-
 ## How Recording Works
 
-At each turn, Concats records the transcript as a lightweight session commit.
+Concats writes two parallel, empty-tree Git histories anchored to your branch commits and **never touches your working branch**:
 
-Turns live under `refs/agent/sessions/<session-id>`, parent-linked to the commit that was checked out, so normal Git graph tooling can traverse from user commits to turns. Concats **never touches your working branch**. It doesn't stage files, it doesn't commit to your branch. Your branches, your PRs, your commits — all yours.
+- **`refs/agent/sessions/<session-id>`** — the full step-indexed trajectory (`<prompt>`, `<thought>`, `<tool>`, `<response>`, plus `Agent`/`Model` trailers).
+- **`refs/agent/evidence/<session-id>`** — cumulative, redacted CAFE(S) review evidence citing exact `[step]` indices (`A4 Provenance`, `N4 Context`, `N5 Necessity`, `N2/N3 Rationale`, `N1 Alternatives`, `A1 Check modified` & `A1 Verification`, `A2 Impact`, `A3 Claims`, `N7 Scope`).
 
-Concats no longer keeps worktree snapshots. Older versions stored them under `refs/agent/snapshots/`, which can grow to gigabytes; delete them and reclaim the space with:
+Because `refs/agent/evidence/*` has no Git parent edge to `refs/agent/sessions/*`, you can push review evidence without the full transcript. Evidence still quotes short excerpts of it (the first prompt, the agent's reasoning, commands and their output), redacted for secrets, private URLs, local paths, and any `evidence.redact_patterns` in `~/.config/concats/config.toml`. Redaction is pattern-based, so read the evidence before you push it:
 
 ```sh
-git for-each-ref --format='delete %(refname)' refs/agent/snapshots | git update-ref --stdin
+# Push redacted review evidence (not the full transcript)
+git push origin 'refs/agent/evidence/<session-id>'
+
+# Push full transcripts separately
+git push origin 'refs/agent/sessions/<session-id>'
+```
+
+## Inspecting Sessions and Evidence
+
+```sh
+# List sessions (optionally filtered to those reaching a commit/branch)
+concats sessions
+concats sessions HEAD
+
+# View step-indexed turn history
+concats log <session-id>
+
+# View, verify, or export CAFE(S) review evidence
+concats evidence <session-id> --verify
+concats evidence <session-id> --markdown
+concats evidence main..HEAD --markdown
+concats evidence <session-id> --rebuild --base main
+```
+
+Standard Git tooling also works directly:
+
+```sh
+git show refs/agent/evidence/<session-id>
+git for-each-ref --contains HEAD
+```
+
+### Cleaning Up Old Snapshot Refs
+
+Concats no longer takes worktree snapshots (`refs/agent/snapshots/*`). If you have snapshot refs from an earlier version, remove them and reclaim disk space with:
+
+```sh
+git for-each-ref --format='delete %(refname)' refs/agent/snapshots/ | git update-ref --stdin
 git gc --prune=now
 ```
 

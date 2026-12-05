@@ -4,7 +4,7 @@
 
 Concats is a Git-native session recording system for AI coding agents. It records the back-and-forth between humans and agents — prompts, responses, and tool calls — as structured Git commits on dedicated refs. Sessions are stored in the repository itself using standard Git objects, transportable with `git push`/`git fetch`, and inspectable with normal Git tooling.
 
-The core concepts are **sessions** (identified by a ref under `refs/agent/sessions/`), **turns** (lightweight session commits carrying a structured transcript in their message), and **entries** (prompt, response, and tool-call records within a turn).
+The core concepts are **sessions** (identified by a ref under `refs/agent/sessions/`), **turns** (lightweight session commits carrying a step-indexed trajectory in their message), **evidence** (redacted CAFE(S) review summaries under `refs/agent/evidence/` anchored in parallel to branch commits), and **entries** (prompt, thought, tool-call, and response records within a turn).
 
 ## Required Checks
 

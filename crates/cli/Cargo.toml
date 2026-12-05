@@ -16,11 +16,13 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
+concats_config = { workspace = true }
 concats_core = { workspace = true }
 concats_hooks = { workspace = true }
 clap = { workspace = true }
 gix = { workspace = true }
 miette = { workspace = true }
+serde_json = { workspace = true }
 time = { workspace = true }
 tracing-subscriber = { workspace = true }
 
@@ -32,7 +34,6 @@ concats_highlight = { workspace = true, optional = true }
 concats_languages = { workspace = true, optional = true }
 concats_state = { workspace = true, optional = true }
 concats_review = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 concats_fixture = { workspace = true }
@@ -50,5 +51,4 @@ review = [
     "dep:concats_languages",
     "dep:concats_state",
     "dep:concats_review",
-    "dep:serde_json",
 ]
