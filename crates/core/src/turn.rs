@@ -1,5 +1,5 @@
 use concats_message::SessionId;
-pub use concats_message::{TurnEntry, TurnEntryKind};
+pub use concats_message::{ToolCall, ToolKind, ToolStatus, TurnEntry, TurnEntryKind};
 use time::OffsetDateTime;
 
 use crate::{

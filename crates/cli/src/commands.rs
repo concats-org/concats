@@ -375,6 +375,17 @@ fn print_turn(turn: &Turn) {
             TurnEntryKind::Prompt { text } => {
                 println!("  > {text}");
             }
+            TurnEntryKind::Thought { text } => {
+                println!("  ~ {text}");
+            }
+            TurnEntryKind::ToolCall(call) => {
+                let target = call.target.as_deref().unwrap_or("");
+                match call.exit_code {
+                    Some(code) => println!("  [{}] {target} (exit {code})", call.kind),
+                    None if target.is_empty() => println!("  [{}]", call.kind),
+                    None => println!("  [{}] {target}", call.kind),
+                }
+            }
             TurnEntryKind::Response { text } => {
                 for line in text.lines() {
                     println!("  {line}");
