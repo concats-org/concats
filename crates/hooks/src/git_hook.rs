@@ -138,7 +138,7 @@ mod tests {
     use super::*;
 
     fn init_git_repo(dir: &Path) -> PathBuf {
-        git2::Repository::init(dir).unwrap();
+        concats_fixture::git(dir, &["init", "-q"]);
         dir.join(".git")
     }
 

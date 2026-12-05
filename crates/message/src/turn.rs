@@ -3,10 +3,9 @@ use std::{fmt::Display, str::FromStr};
 use pest::{Parser as _, iterators::Pair};
 use pest_derive::Parser;
 
-use crate::{Error, Result, SessionId};
+use crate::{Error, Result, SESSION_TRAILER_PREFIX, SessionId};
 
 const DEFAULT_TURN_SUBJECT: &str = "turn";
-const SESSION_TRAILER_PREFIX: &str = "Session: ";
 const AGENT_TRAILER_PREFIX: &str = "Agent: ";
 
 #[derive(Parser)]
@@ -117,11 +116,11 @@ impl FromStr for Turn {
 
     fn from_str(input: &str) -> Result<Self> {
         let mut pairs = TurnParser::parse(Rule::commit_message, input)
-            .map_err(|error| Error::turn(format!("invalid turn commit message: {error}")))?;
+            .map_err(|error| Error(format!("invalid turn commit message: {error}")))?;
 
         let commit_message = pairs
             .next()
-            .ok_or_else(|| Error::turn("invalid turn commit message"))?;
+            .ok_or_else(|| Error("invalid turn commit message".into()))?;
 
         let mut subject = None;
         let mut session_id = None;
@@ -151,9 +150,9 @@ impl FromStr for Turn {
             }
         }
 
-        let subject = subject.ok_or_else(|| Error::turn("turn subject is required"))?;
+        let subject = subject.ok_or_else(|| Error("turn subject is required".into()))?;
         let session_id =
-            session_id.ok_or_else(|| Error::turn("turn Session trailer is required"))?;
+            session_id.ok_or_else(|| Error("turn Session trailer is required".into()))?;
         validate_trailer_value("subject", &subject)?;
         if let Some(agent_name) = &agent_name {
             validate_trailer_value("agent name", agent_name)?;
@@ -188,11 +187,6 @@ impl Display for Turn {
                     f.write_str(&escape_text(text))?;
                     f.write_str("</response>")?;
                 }
-                TurnEntryKind::ToolCall { kind } => {
-                    f.write_str("<tool kind=\"")?;
-                    f.write_str(&escape_text(kind.as_str()).replace('"', "&quot;"))?;
-                    f.write_str("\" />")?;
-                }
             }
         }
 
@@ -218,64 +212,6 @@ pub struct TurnEntry {
     pub kind: TurnEntryKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TurnToolKind {
-    Read,
-    Edit,
-    Delete,
-    Move,
-    Search,
-    Execute,
-    Think,
-    Fetch,
-    SwitchMode,
-    Other,
-}
-
-impl TurnToolKind {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Edit => "edit",
-            Self::Delete => "delete",
-            Self::Move => "move",
-            Self::Search => "search",
-            Self::Execute => "execute",
-            Self::Think => "think",
-            Self::Fetch => "fetch",
-            Self::SwitchMode => "switch_mode",
-            Self::Other => "other",
-        }
-    }
-}
-
-impl Display for TurnToolKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for TurnToolKind {
-    type Err = Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        match value {
-            "read" => Ok(Self::Read),
-            "edit" => Ok(Self::Edit),
-            "delete" => Ok(Self::Delete),
-            "move" => Ok(Self::Move),
-            "search" => Ok(Self::Search),
-            "execute" => Ok(Self::Execute),
-            "think" => Ok(Self::Think),
-            "fetch" => Ok(Self::Fetch),
-            "switch_mode" => Ok(Self::SwitchMode),
-            "other" => Ok(Self::Other),
-            _ => Err(Error::turn(format!("unsupported turn tool kind: {value}"))),
-        }
-    }
-}
-
 impl TurnEntry {
     #[must_use]
     pub fn prompt_now(text: impl Into<String>) -> Self {
@@ -291,13 +227,6 @@ impl TurnEntry {
         }
     }
 
-    #[must_use]
-    pub fn tool_call_now(kind: TurnToolKind) -> Self {
-        Self {
-            kind: TurnEntryKind::ToolCall { kind },
-        }
-    }
-
     fn summary(&self) -> String {
         self.kind.summary()
     }
@@ -307,7 +236,6 @@ impl TurnEntry {
 pub enum TurnEntryKind {
     Prompt { text: String },
     Response { text: String },
-    ToolCall { kind: TurnToolKind },
 }
 
 impl TurnEntryKind {
@@ -316,11 +244,12 @@ impl TurnEntryKind {
             Self::Prompt { text } | Self::Response { text } => {
                 text.split_whitespace().collect::<Vec<_>>().join(" ")
             }
-            Self::ToolCall { kind } => kind.to_string(),
         }
     }
 }
 
+// NOTE: the reader's half of Display, one entry per pest rule; inlined, it nests in the parse loop.
+// coland-ignore: @coland/single_caller_private_function
 fn parse_entry(pair: Pair<'_, Rule>) -> Result<TurnEntry> {
     match pair.as_rule() {
         Rule::prompt => {
@@ -331,18 +260,12 @@ fn parse_entry(pair: Pair<'_, Rule>) -> Result<TurnEntry> {
             let text = pair.into_inner().next().map_or("", |text| text.as_str());
             Ok(TurnEntry::response_now(unescape_entities(text)?))
         }
-        Rule::tool => {
-            let kind = pair
-                .into_inner()
-                .next()
-                .map_or("", |kind| kind.as_str())
-                .parse()?;
-            Ok(TurnEntry::tool_call_now(kind))
-        }
         _ => unreachable!("unexpected turn entry rule: {:?}", pair.as_rule()),
     }
 }
 
+// NOTE: the writer's half of unescape_entities, for each entry kind Display writes.
+// coland-ignore: @coland/single_caller_private_function
 fn escape_text(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -368,7 +291,7 @@ fn unescape_entities(value: &str) -> Result<String> {
             decoded.push('"');
             remaining = rest;
         } else {
-            return Err(Error::turn("turn body contains invalid escape"));
+            return Err(Error("turn body contains invalid escape".into()));
         }
     }
 
@@ -378,35 +301,21 @@ fn unescape_entities(value: &str) -> Result<String> {
 
 fn validate_trailer_value(label: &str, value: &str) -> Result<()> {
     if value.is_empty() {
-        return Err(Error::turn(format!("{label} must not be empty")));
+        return Err(Error(format!("{label} must not be empty")));
     }
     if value.contains(['\n', '\r']) {
-        return Err(Error::turn(format!(
-            "{label} cannot contain newline characters"
-        )));
+        return Err(Error(format!("{label} cannot contain newline characters")));
     }
     Ok(())
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, clippy::cognitive_complexity)]
 mod tests {
     use super::*;
 
     fn session_id(value: &str) -> SessionId {
         value.parse().unwrap()
-    }
-
-    #[test]
-    fn session_id_parses_bare_value() {
-        let session_id: SessionId = "session-a".parse().unwrap();
-        assert_eq!(session_id.as_ref(), "session-a");
-    }
-
-    #[test]
-    fn session_id_rejects_empty_value() {
-        let error = "".parse::<SessionId>().unwrap_err();
-        assert!(error.to_string().contains("session id must not be empty"));
     }
 
     #[test]
@@ -416,7 +325,7 @@ mod tests {
         assert_eq!(message.subject(), "turn");
         assert_eq!(message.session_id().as_ref(), "session-a");
         assert_eq!(message.agent_name(), None);
-        assert!(message.entries().is_empty());
+        assert_eq!(message.entries(), []);
     }
 
     #[test]
@@ -430,15 +339,15 @@ mod tests {
 
         assert_eq!(base.subject(), "turn");
         assert_eq!(base.agent_name(), None);
-        assert!(base.entries().is_empty());
+        assert_eq!(base.entries(), []);
 
         assert_eq!(with_subject.subject(), "custom");
         assert_eq!(with_subject.agent_name(), None);
-        assert!(with_subject.entries().is_empty());
+        assert_eq!(with_subject.entries(), []);
 
         assert_eq!(with_agent.subject(), "custom");
         assert_eq!(with_agent.agent_name(), Some("Claude"));
-        assert!(with_agent.entries().is_empty());
+        assert_eq!(with_agent.entries(), []);
 
         assert_eq!(with_entry.subject(), "custom");
         assert_eq!(with_entry.agent_name(), Some("Claude"));
@@ -456,20 +365,6 @@ mod tests {
     }
 
     #[test]
-    fn display_formats_tool_call_entries() {
-        let message = Turn::new(session_id("session-a"))
-            .with_agent_name("Claude")
-            .unwrap()
-            .with_entry(TurnEntry::prompt_now("hello"))
-            .with_entry(TurnEntry::tool_call_now(TurnToolKind::Read));
-
-        assert_eq!(
-            message.to_string(),
-            "turn\n\n<prompt>hello</prompt>\n<tool kind=\"read\" />\n\nSession: session-a\nAgent: Claude"
-        );
-    }
-
-    #[test]
     fn message_round_trip_preserves_entries() {
         let message = Turn::new(session_id("session-a"))
             .with_subject("custom subject")
@@ -477,8 +372,7 @@ mod tests {
             .with_agent_name("Claude")
             .unwrap()
             .with_entry(TurnEntry::prompt_now("hello"))
-            .with_entry(TurnEntry::response_now("done"))
-            .with_entry(TurnEntry::tool_call_now(TurnToolKind::Read));
+            .with_entry(TurnEntry::response_now("done"));
 
         let parsed: Turn = message.to_string().parse().unwrap();
 
@@ -504,14 +398,6 @@ mod tests {
             .with_entry(TurnEntry::response_now("done now"));
 
         assert_eq!(message.suggest_subject().as_deref(), Some("done now"));
-    }
-
-    #[test]
-    fn suggest_subject_falls_back_to_tool_kind() {
-        let message = Turn::new(session_id("session-a"))
-            .with_entry(TurnEntry::tool_call_now(TurnToolKind::Execute));
-
-        assert_eq!(message.suggest_subject().as_deref(), Some("execute"));
     }
 
     #[test]
@@ -552,31 +438,7 @@ mod tests {
         assert_eq!(parsed.subject(), "custom subject");
         assert_eq!(parsed.session_id().as_ref(), "session-a");
         assert_eq!(parsed.agent_name(), None);
-        assert!(parsed.entries().is_empty());
-    }
-
-    #[test]
-    fn tool_kind_round_trips_through_strings() {
-        let kind: TurnToolKind = "read".parse().unwrap();
-
-        assert_eq!(kind, TurnToolKind::Read);
-        assert_eq!(kind.to_string(), "read");
-    }
-
-    #[test]
-    fn tool_kind_rejects_unknown_value() {
-        let error = "unknown".parse::<TurnToolKind>().unwrap_err();
-
-        assert!(error.to_string().contains("unsupported turn tool kind"));
-    }
-
-    #[test]
-    fn parsed_message_rejects_unknown_tool_kind() {
-        let error = "turn\n\n<tool kind=\"unknown\" />\n\nSession: session-a"
-            .parse::<Turn>()
-            .unwrap_err();
-
-        assert!(error.to_string().contains("unsupported turn tool kind"));
+        assert_eq!(parsed.entries(), []);
     }
 
     #[test]

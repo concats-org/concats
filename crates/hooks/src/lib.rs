@@ -5,8 +5,8 @@ use std::{
 };
 
 use concats_core::{
-    Repository,
     error::{Error, Result},
+    turn::TurnEntry,
 };
 use serde::Deserialize;
 
@@ -25,11 +25,16 @@ struct HookPayload {
 enum HandlerAction {
     SessionStarted,
     PromptSubmitted,
-    FilesChanged,
     Stop,
+    // NOTE: the file-write events that took snapshots, droid and copilot
+    // `PreToolUse`, amp `tool.call` and opencode `tool.execute.before` are no
+    // longer installed, but an older install still sends them until it is
+    // reinstalled.
     Ignore,
 }
 
+// NOTE: the one dispatch every agent without its own payload shares; its spread is the point.
+// coland-ignore: @coland/cross_file_call_coupling, @coland/high_call_degree
 fn dispatch_simple(
     agent_name: &str,
     default_session_id: &str,
@@ -40,22 +45,27 @@ fn dispatch_simple(
     let payload: HookPayload = serde_json::from_str(payload_json)
         .map_err(|error| Error::session(format!("invalid {agent_name} payload: {error}")))?;
     let session_id = payload.session_id.as_deref().unwrap_or(default_session_id);
-    let worktree_root = find_worktree_root(payload.cwd.as_deref().map(Path::new))?;
-    let repo = Rc::new(Repository::open(&worktree_root)?);
+    let repo = open_repo(payload.cwd.as_deref())?;
+    // NOTE: Opened per action, so an ignored event, or a submit without a
+    // prompt, creates no session.
+    let session = || handler::load_or_create_session(repo, session_id);
 
     match resolve(event)? {
-        HandlerAction::SessionStarted => handler::on_session_started(repo, session_id),
+        HandlerAction::SessionStarted => session().map(drop),
         HandlerAction::PromptSubmitted => match payload.prompt.as_deref() {
-            Some(prompt) => handler::on_prompt_submitted(repo, session_id, agent_name, prompt),
+            Some(prompt) => handler::on_prompt_submitted(&session()?, agent_name, prompt),
             None => Ok(()),
         },
-        HandlerAction::FilesChanged => handler::on_files_changed(repo, session_id, agent_name),
         HandlerAction::Stop => {
             let response = payload
                 .response
                 .as_deref()
                 .unwrap_or("(response not captured)");
-            handler::on_stop(repo, session_id, agent_name, response)
+            handler::on_stop(
+                &session()?,
+                agent_name,
+                &[TurnEntry::response_now(response)],
+            )
         }
         HandlerAction::Ignore => Ok(()),
     }
@@ -85,11 +95,19 @@ pub fn find_worktree_root(cwd: Option<&Path>) -> Result<PathBuf> {
         Some(dir) => dir.to_path_buf(),
         None => std::env::current_dir()?,
     };
-    let repo = git2::Repository::discover(&start)?;
+    let repo = gix::discover(&start).map_err(Error::git)?;
     let workdir = repo
         .workdir()
         .ok_or_else(|| Error::session("bare repository not supported"))?;
     Ok(workdir.to_path_buf())
+}
+
+fn open_repo(cwd: Option<&str>) -> Result<Rc<gix::Repository>> {
+    let worktree_root = find_worktree_root(cwd.map(Path::new))?;
+    // NOTE: Not the repository `find_worktree_root` discovered: for a repo
+    // the user does not own, discovery caps its object store at 32 index
+    // slots, which `gix::open` does not.
+    Ok(Rc::new(gix::open(&worktree_root).map_err(Error::git)?))
 }
 
 pub mod amp;
@@ -101,7 +119,6 @@ pub mod droid;
 pub mod gemini;
 pub mod git_hook;
 pub mod handler;
-pub mod helpers;
 pub mod json_config;
 pub mod opencode;
 pub mod plugin;
@@ -177,24 +194,10 @@ pub fn find_agent(name: &str) -> Option<&'static dyn Agent> {
 mod tests {
     use std::rc::Rc;
 
-    use concats_core::{Repository, session};
+    use concats_core::session;
+    use concats_fixture::init_repo_with_commit;
 
     use super::*;
-
-    fn init_repo_with_commit(dir: &std::path::Path) {
-        let repo = git2::Repository::init(dir).unwrap();
-        let mut index = repo.index().unwrap();
-        std::fs::write(dir.join("init.txt"), "init").unwrap();
-        index
-            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
-            .unwrap();
-        index.write().unwrap();
-        let tree_oid = index.write_tree().unwrap();
-        let tree = repo.find_tree(tree_oid).unwrap();
-        let sig = git2::Signature::now("test", "test@test").unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
-            .unwrap();
-    }
 
     mod find_agent {
         use super::*;
@@ -222,7 +225,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let repo = Rc::new(Repository::open(dir.path()).unwrap());
+            let repo = Rc::new(gix::open(dir.path()).unwrap());
             assert!(session::open(repo, "session-a").is_ok());
         }
     }
