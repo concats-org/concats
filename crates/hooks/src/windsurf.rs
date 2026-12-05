@@ -26,7 +26,8 @@ impl crate::Agent for WindsurfAgent {
             event,
             payload_json,
             |event| match event {
-                "pre_write_code" | "post_write_code" => Ok(HandlerAction::Ignore),
+                "post_write_code" => Ok(HandlerAction::ToolUsed),
+                "pre_write_code" => Ok(HandlerAction::Ignore),
                 "post_cascade_response_with_transcript" => Ok(HandlerAction::Stop),
                 _ => Err(Error::session(format!(
                     "unknown Windsurf hook event: {event}"

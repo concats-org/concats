@@ -3,8 +3,9 @@ use std::rc::Rc;
 use concats_core::{
     Repository, current_head_oid,
     error::{Error, Result},
+    evidence,
     session::{self, Session},
-    turn::{self, Turn, TurnEntry},
+    turn::{self, ToolCall, Turn, TurnEntry},
 };
 use concats_message::Turn as TurnMessage;
 
@@ -14,30 +15,56 @@ use concats_message::Turn as TurnMessage;
 ///
 /// Returns an error if the turn cannot be committed.
 pub fn on_prompt_submitted(session: &Session, agent_name: &str, prompt: &str) -> Result<()> {
-    commit_turn(session, agent_name, &[TurnEntry::prompt_now(prompt)]).map(drop)
+    commit_turn(session, agent_name, &[TurnEntry::prompt_now(prompt)], None).map(drop)
 }
 
-/// Append one or more transcript entries and close the open turn.
-///
-/// Accepts a slice so adapters that extract multiple artifacts from a single
-/// agent Stop (e.g. Claude's plan-mode plans plus user feedback) can land them
-/// as separate entries on the same turn.
+/// Record a single tool-call step onto the open turn (or start a turn if none
+/// is open).
 ///
 /// # Errors
 ///
-/// Returns an error if the current turn cannot be loaded, or the entry commit
-/// or amendment fails.
-pub fn on_stop(session: &Session, agent_name: &str, entries: &[TurnEntry]) -> Result<()> {
+/// Returns an error if the turn cannot be loaded, committed, or amended.
+pub fn on_tool_use(session: &Session, agent_name: &str, call: ToolCall) -> Result<()> {
+    let entry = TurnEntry::tool_call_now(call);
+    match open_turn(session)? {
+        Some(turn) => {
+            let message = turn.message().clone().with_entry(entry);
+            session::amend(session, &message).map(drop)
+        }
+        None => commit_turn(session, agent_name, &[entry], None).map(drop),
+    }
+}
+
+/// Append transcript entries, record the turn's model when the agent reports
+/// one, close the open turn, and update `refs/agent/evidence/<session-id>`.
+///
+/// # Errors
+///
+/// Returns an error if the current turn cannot be loaded, the entry commit or
+/// amendment fails, the config cannot be loaded, or evidence persistence fails.
+pub fn on_stop(
+    session: &Session,
+    agent_name: &str,
+    entries: &[TurnEntry],
+    model: Option<&str>,
+) -> Result<()> {
     match open_turn(session)? {
         Some(turn) => {
             let message = entries
                 .iter()
                 .cloned()
                 .fold(turn.message().clone(), TurnMessage::with_entry);
-            session::amend(session, &message).map(drop)
+            session::amend(session, &with_model(message, model)?)?;
         }
-        None => commit_turn(session, agent_name, entries).map(drop),
+        None => {
+            commit_turn(session, agent_name, entries, model)?;
+        }
     }
+    // NOTE: Loaded after the turn is recorded, so a broken config loses no
+    // transcript, but before evidence is written, so it never skips redaction.
+    let config = concats_config::load_config()
+        .map_err(|error| Error::session(format!("cannot load concats config: {error}")))?;
+    evidence::build_and_write(session, None, &config.evidence.redact_patterns).map(drop)
 }
 
 /// Open the session, creating it at `HEAD` on its first hook.
@@ -58,15 +85,26 @@ pub fn load_or_create_session(repo: Rc<Repository>, session_id: &str) -> Result<
 
 /// Commit a new turn holding `entries`, titled after the first one with a
 /// summary.
-fn commit_turn(session: &Session, agent_name: &str, entries: &[TurnEntry]) -> Result<Turn> {
-    let message = entries.iter().cloned().fold(
-        TurnMessage::new(session.id.clone()).with_agent_name(agent_name)?,
-        TurnMessage::with_entry,
-    );
+fn commit_turn(
+    session: &Session,
+    agent_name: &str,
+    entries: &[TurnEntry],
+    model: Option<&str>,
+) -> Result<Turn> {
+    let base = TurnMessage::new(session.id.clone()).with_agent_name(agent_name)?;
+    let message = entries.iter().cloned().fold(base, TurnMessage::with_entry);
+    let message = with_model(message, model)?;
     let subject = message
         .suggest_subject()
         .unwrap_or_else(|| "turn".to_string());
     session::commit(session, &message.with_subject(subject)?)
+}
+
+fn with_model(message: TurnMessage, model: Option<&str>) -> Result<TurnMessage> {
+    match model.filter(|model| !model.is_empty()) {
+        Some(model) => Ok(message.with_model(model)?),
+        None => Ok(message),
+    }
 }
 
 fn open_turn(session: &Session) -> Result<Option<Turn>> {
@@ -84,14 +122,13 @@ mod tests {
     use std::rc::Rc;
 
     use concats_core::{
-        session,
-        turn::{self, TurnEntry},
+        evidence, session,
+        turn::{self, ToolCall, ToolKind, TurnEntry},
     };
     use concats_fixture::init_repo_with_commit;
 
     use super::*;
 
-    /// No snapshot ref, and so no worktree tree, is written for a turn.
     fn assert_no_snapshot(dir: &std::path::Path) {
         let repo = gix::open(dir).unwrap();
         let refs = repo.references().unwrap();
@@ -151,24 +188,38 @@ mod tests {
         use super::*;
 
         #[test]
-        fn closes_active_turn() {
+        fn closes_active_turn_and_writes_evidence_ref() {
             let dir = tempfile::tempdir().unwrap();
             init_repo_with_commit(dir.path());
 
             let repo = Rc::new(gix::open(dir.path()).unwrap());
-            let session = super::load_or_create_session(repo, "session-a").unwrap();
+            let session = super::load_or_create_session(repo.clone(), "session-a").unwrap();
             super::on_prompt_submitted(&session, "Test", "hello").unwrap();
-            super::on_stop(&session, "Test", &[TurnEntry::response_now("done")]).unwrap();
+            super::on_tool_use(
+                &session,
+                "Test",
+                ToolCall::new(ToolKind::Read).with_target("README.md"),
+            )
+            .unwrap();
+            super::on_stop(
+                &session,
+                "Test",
+                &[TurnEntry::response_now("done")],
+                Some("test-model"),
+            )
+            .unwrap();
 
             let turns = turn::list(&session).unwrap();
             assert_no_snapshot(dir.path());
-            assert_eq!(
-                turns[0].entries(),
-                [
-                    TurnEntry::prompt_now("hello"),
-                    TurnEntry::response_now("done")
-                ]
-            );
+            assert_eq!(turns[0].message().model(), Some("test-model"));
+            assert_eq!(turns[0].entries().len(), 3);
+
+            let ev = evidence::latest(&repo, &session.id)
+                .unwrap()
+                .expect("evidence ref should be created on stop");
+            assert!(ev.message().to_string().contains("A4 Provenance:"));
+            assert!(ev.message().to_string().contains("test-model"));
+            assert!(ev.message().to_string().contains("README.md"));
         }
 
         #[test]
@@ -186,6 +237,7 @@ mod tests {
                     TurnEntry::response_now("first"),
                     TurnEntry::response_now("second"),
                 ],
+                None,
             )
             .unwrap();
 
@@ -208,7 +260,13 @@ mod tests {
 
             let repo = Rc::new(gix::open(dir.path()).unwrap());
             let session = super::load_or_create_session(repo, "session-a").unwrap();
-            super::on_stop(&session, "Test", &[TurnEntry::response_now("done now")]).unwrap();
+            super::on_stop(
+                &session,
+                "Test",
+                &[TurnEntry::response_now("done now")],
+                None,
+            )
+            .unwrap();
 
             let turns = turn::list(&session).unwrap();
             assert_eq!(turns.len(), 1);

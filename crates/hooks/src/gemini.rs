@@ -27,7 +27,8 @@ impl crate::Agent for GeminiAgent {
             event,
             payload_json,
             |event| match event {
-                "AfterTool" | "BeforeTool" => Ok(HandlerAction::Ignore),
+                "AfterTool" => Ok(HandlerAction::ToolUsed),
+                "BeforeTool" => Ok(HandlerAction::Ignore),
                 _ => Err(Error::session(format!(
                     "unknown Gemini hook event: {event}"
                 ))),
@@ -60,7 +61,7 @@ fn install_hooks(mut value: serde_json::Value, binary: &Path) -> Result<serde_js
     json_config::install_hooks(
         value,
         AGENT,
-        &["BeforeTool", "AfterTool"],
+        &["AfterTool"],
         |_, command| {
             serde_json::json!({
                 "matcher": MATCHER,
@@ -97,7 +98,7 @@ mod tests {
             let data = serde_json::to_string(&config).unwrap();
             assert!(data.contains("other-tool hook"));
             assert!(data.contains("concats hook gemini AfterTool"));
-            assert!(data.contains("concats hook gemini BeforeTool"));
+            assert!(!data.contains("concats hook gemini BeforeTool"));
             assert!(data.contains("\"enableHooks\":true"));
         }
     }

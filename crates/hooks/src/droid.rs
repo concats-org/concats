@@ -27,7 +27,8 @@ impl crate::Agent for DroidAgent {
             event,
             payload_json,
             |event| match event {
-                "PostToolUse" | "PreToolUse" => Ok(HandlerAction::Ignore),
+                "PostToolUse" => Ok(HandlerAction::ToolUsed),
+                "PreToolUse" => Ok(HandlerAction::Ignore),
                 _ => Err(Error::session(format!("unknown Droid hook event: {event}"))),
             },
         )
