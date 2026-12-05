@@ -7,7 +7,7 @@ use std::{
 };
 
 use concats_core::{
-    Repository, rewrite,
+    Repository, evidence, rewrite,
     session::{self, Session},
     turn::{self, Turn, TurnEntryKind},
 };
@@ -44,6 +44,30 @@ fn session_command(cli: Cli) -> miette::Result<()> {
             session_ref,
             workspace,
         }) => run_sessions_list(session_ref.as_deref(), workspace),
+        Some(Commands::Evidence {
+            target,
+            rebuild,
+            base,
+            verify,
+            markdown,
+            json,
+            workspace,
+        }) => {
+            let repo = open_repo(workspace)?;
+            let commits =
+                resolve_evidence_targets(&repo, target.as_deref(), rebuild, base.as_deref())?;
+            if verify && !commits.is_empty() {
+                verify_evidence_commits(&repo, &commits)?;
+            }
+            let format = if json {
+                EvidenceFormat::Json
+            } else if markdown {
+                EvidenceFormat::Markdown
+            } else {
+                EvidenceFormat::Plain
+            };
+            print_evidence(&commits, format)
+        }
         Some(Commands::Rewrite { kind, workspace }) => run_rewrite(kind.as_deref(), workspace),
         None => {
             use clap::CommandFactory;
@@ -279,7 +303,11 @@ fn run_sessions_list(filter_ref: Option<&str>, workspace: Option<PathBuf>) -> mi
             turns.len(),
         );
     }
-    println!("\npush a session with git:\n           git push <remote> 'refs/agent/sessions/<id>'");
+    println!(
+        "\npush with git:\n  \
+         git push <remote> 'refs/agent/evidence/<id>'   (redacted review evidence only)\n  \
+         git push <remote> 'refs/agent/sessions/<id>'   (full transcript)"
+    );
 
     Ok(())
 }
@@ -357,21 +385,22 @@ fn run_log(
 
     let end = turns.len() - resolved.offset_from_tip;
     let visible = &turns[..end];
-    let visible = match count {
-        Some(n) => &visible[visible.len().saturating_sub(n)..],
-        None => visible,
+    let skip = match count {
+        Some(n) => visible.len().saturating_sub(n),
+        None => 0,
     };
+    let mut step_offset: usize = visible[..skip].iter().map(|t| t.entries().len()).sum();
 
     println!("session {} ({} turns)\n", resolved.session.id, turns.len());
 
-    for turn in visible {
-        print_turn(turn);
+    for turn in &visible[skip..] {
+        print_turn(turn, &mut step_offset);
     }
 
     Ok(())
 }
 
-fn print_turn(turn: &Turn) {
+fn print_turn(turn: &Turn, step_offset: &mut usize) {
     let ts = turn
         .created_at
         .format(&time::format_description::well_known::Rfc3339)
@@ -379,30 +408,195 @@ fn print_turn(turn: &Turn) {
     println!("turn {} {ts}", turn.oid.to_hex_with_len(7));
 
     for entry in turn.entries() {
+        *step_offset += 1;
+        let step = *step_offset;
         match &entry.kind {
             TurnEntryKind::Prompt { text } => {
-                println!("  > {text}");
+                println!("  [{step}] > {text}");
             }
             TurnEntryKind::Thought { text } => {
-                println!("  ~ {text}");
+                println!("  [{step}] ~ {text}");
             }
             TurnEntryKind::ToolCall(call) => {
                 let target = call.target.as_deref().unwrap_or("");
                 match call.exit_code {
-                    Some(code) => println!("  [{}] {target} (exit {code})", call.kind),
-                    None if target.is_empty() => println!("  [{}]", call.kind),
-                    None => println!("  [{}] {target}", call.kind),
+                    Some(code) => println!("  [{step}] [{}] {target} (exit {code})", call.kind),
+                    None if target.is_empty() => println!("  [{step}] [{}]", call.kind),
+                    None => println!("  [{step}] [{}] {target}", call.kind),
                 }
             }
             TurnEntryKind::Response { text } => {
-                for line in text.lines() {
-                    println!("  {line}");
+                for (i, line) in text.lines().enumerate() {
+                    if i == 0 {
+                        println!("  [{step}] {line}");
+                    } else {
+                        println!("      {line}");
+                    }
                 }
             }
         }
     }
 
     println!();
+}
+
+// ---------------------------------------------------------------------------
+// concats evidence
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum EvidenceFormat {
+    Plain,
+    Markdown,
+    Json,
+}
+
+fn print_evidence(
+    commits: &[evidence::EvidenceCommit],
+    format: EvidenceFormat,
+) -> miette::Result<()> {
+    if commits.is_empty() {
+        println!("no evidence found (record a session, or pass --rebuild)");
+        return Ok(());
+    }
+
+    if matches!(format, EvidenceFormat::Json) {
+        let messages: Vec<_> = commits
+            .iter()
+            .map(evidence::EvidenceCommit::message)
+            .collect();
+        let rendered = serde_json::to_string_pretty(&messages)
+            .map_err(|e| miette::miette!("failed to serialize evidence: {e}"))?;
+        println!("{rendered}");
+        return Ok(());
+    }
+
+    for (index, commit) in commits.iter().enumerate() {
+        if index > 0 {
+            println!("\n---\n");
+        }
+        match format {
+            EvidenceFormat::Markdown => println!("{}", commit.message().render_markdown()),
+            EvidenceFormat::Plain => println!("{}", commit.message()),
+            EvidenceFormat::Json => unreachable!("handled above"),
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_evidence_targets(
+    repo: &Rc<Repository>,
+    target: Option<&str>,
+    rebuild: bool,
+    base: Option<&str>,
+) -> miette::Result<Vec<evidence::EvidenceCommit>> {
+    let target = target.unwrap_or("HEAD");
+    let redact_patterns = concats_config::load_config()?.evidence.redact_patterns;
+    let explicit_base = base.map(|b| revparse_oid(repo, b)).transpose()?;
+    let diff_to_head = explicit_base
+        .map(|base| revparse_oid(repo, "HEAD").map(|head| base..head))
+        .transpose()?;
+
+    if let Some((base_spec, head_spec)) = target.split_once("..") {
+        let base_oid = revparse_oid(
+            repo,
+            if base_spec.is_empty() {
+                "HEAD"
+            } else {
+                base_spec
+            },
+        )?;
+        let range_head = revparse_oid(
+            repo,
+            if head_spec.is_empty() {
+                "HEAD"
+            } else {
+                head_spec
+            },
+        )?;
+        if rebuild {
+            let sessions = session::for_range(repo, base_oid, range_head)
+                .map_err(|e| miette::miette!("{e}"))?;
+            let diff = explicit_base.unwrap_or(base_oid)..range_head;
+            return rebuild_sessions(&sessions, Some(&diff), &redact_patterns);
+        }
+        return evidence::for_range(repo, base_oid, range_head).map_err(|e| miette::miette!("{e}"));
+    }
+
+    if let Ok(session_id) = target.parse::<concats_core::SessionId>() {
+        if rebuild && let Ok(session) = session::open(Rc::clone(repo), session_id.as_ref()) {
+            return rebuild_sessions(&[session], diff_to_head.as_ref(), &redact_patterns);
+        }
+        // NOTE: Showing evidence never writes it; a session without evidence
+        // yet needs an explicit --rebuild.
+        if let Some(ev) = evidence::latest(repo, &session_id).map_err(|e| miette::miette!("{e}"))? {
+            return Ok(vec![ev]);
+        }
+        if session::open(Rc::clone(repo), session_id.as_ref()).is_ok() {
+            return Ok(Vec::new());
+        }
+    }
+
+    let oid = revparse_oid(repo, target)?;
+    if rebuild {
+        let sessions = session::containing(repo, oid).map_err(|e| miette::miette!("{e}"))?;
+        return rebuild_sessions(&sessions, diff_to_head.as_ref(), &redact_patterns);
+    }
+    evidence::containing(repo, oid).map_err(|e| miette::miette!("{e}"))
+}
+
+fn rebuild_sessions(
+    sessions: &[Session],
+    diff: Option<&std::ops::Range<gix::ObjectId>>,
+    redact_patterns: &[String],
+) -> miette::Result<Vec<evidence::EvidenceCommit>> {
+    let mut rebuilt = Vec::new();
+    for session in sessions {
+        if let Some(ev) = evidence::build_and_write(session, diff.cloned(), redact_patterns)
+            .map_err(|e| miette::miette!("{e}"))?
+        {
+            rebuilt.push(ev);
+        }
+    }
+    Ok(rebuilt)
+}
+
+fn verify_evidence_commits(
+    repo: &Rc<Repository>,
+    commits: &[evidence::EvidenceCommit],
+) -> miette::Result<()> {
+    let mut failures = Vec::new();
+    for ev in commits {
+        let session = session::open(Rc::clone(repo), ev.session_id().as_ref()).map_err(|e| {
+            miette::miette!(
+                "cannot verify evidence for {}: local transcript ref missing ({e})",
+                ev.session_id()
+            )
+        })?;
+        let turns: Vec<_> = turn::list(&session)
+            .map_err(|e| miette::miette!("{e}"))?
+            .into_iter()
+            .map(|t| t.message().clone())
+            .collect();
+        let report = evidence::verify(ev.message(), &turns);
+        for issue in report.issues {
+            failures.push(format!(
+                "{} [{}]: {}",
+                ev.session_id(),
+                issue.need.label(),
+                issue.message
+            ));
+        }
+    }
+
+    if !failures.is_empty() {
+        return Err(miette::miette!(
+            "evidence verification failed:\n  {}",
+            failures.join("\n  ")
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

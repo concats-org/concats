@@ -153,6 +153,34 @@ pub fn contains(session: &Session, oid: gix::ObjectId) -> Result<bool> {
     git::reachable_from(repo, tip.id, oid)
 }
 
+/// List the sessions with a turn anchored to a commit in `base..head`
+/// (or to `head` alone when the two are equal).
+///
+/// # Errors
+///
+/// Returns an error if the range, session enumeration, or turns cannot be read.
+pub fn for_range(
+    repo: &Rc<gix::Repository>,
+    base: gix::ObjectId,
+    head: gix::ObjectId,
+) -> Result<Vec<Session>> {
+    let range_commits = git::range_commits(repo, base, head)?;
+    let mut matched = Vec::new();
+    for session in list(repo)? {
+        let linked = crate::turn::list(&session)?.iter().any(|turn| {
+            repo.find_commit(turn.oid).is_ok_and(|commit| {
+                commit
+                    .parent_ids()
+                    .any(|parent| range_commits.contains(&parent.detach()))
+            })
+        });
+        if linked {
+            matched.push(session);
+        }
+    }
+    Ok(matched)
+}
+
 /// List the sessions whose refs can reach the given commit, newest first.
 ///
 /// # Errors
