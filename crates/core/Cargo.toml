@@ -14,15 +14,13 @@ path = "src/lib.rs"
 
 [dependencies]
 concats_message = { workspace = true }
-git2 = { workspace = true }
-ignore = { workspace = true }
+dirs = { workspace = true }
+gix = { workspace = true }
 miette = { workspace = true }
 thiserror = { workspace = true }
-serde = { workspace = true }
 time = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-mockall = { workspace = true }
-proptest = { workspace = true }
+concats_fixture = { workspace = true }
 tempfile = { workspace = true }

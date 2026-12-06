@@ -15,4 +15,5 @@ path = "src/lib.rs"
 [dependencies]
 pest = { workspace = true }
 pest_derive = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }

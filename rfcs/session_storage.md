@@ -1,291 +1,165 @@
-# Agent Session Storage
+# Agent Session and Evidence Storage
 
-This RFC defines how Concats records interactive agent sessions in Git using
-two linked histories: transcript-only turns and full worktree snapshots.
+This RFC defines how Concats records interactive agent sessions and extracted
+CAFE(S) code-review evidence in Git using two parallel, independently pushable
+histories: step-indexed transcripts and redacted review evidence.
 
 ## Motivation
 
 We want to preserve more than a final branch narrative. A recorded session
-should keep the prompts, responses, tool calls, and repository states that led
-to the result, while staying inspectable with normal Git tooling.
+should keep the prompts, reasoning, tool calls, and responses that led to the
+result, while also producing concise, traceable review evidence organized around
+reviewer information needs (Estes et al., arXiv:2611.40622).
 
-The storage model also needs to keep branch history separate from session
-history. Concats must not write commits onto the user's branch or stage files
-for them. Session refs may point at branch history, but the branch itself stays
-untouched.
+The storage model keeps branch history untouched and keeps raw transcripts
+separable from redacted review evidence:
+
+- Concats never writes commits onto the user's branch or stages files for them.
+- Pushing `refs/agent/evidence/<session-id>` transfers only redacted review
+  evidence and the branch commits it anchors to — never the full transcript.
+  Evidence does quote short, redacted excerpts of the transcript (prompt,
+  reasoning, commands and their output).
+- Pushing `refs/agent/sessions/<session-id>` transfers the full trajectory
+  independently.
 
 ## Data Model
 
 A recorded session consists of:
 
-- a session identifier
-- a turn ref under `refs/agent/sessions/<session-id>`
-- zero or more turn commits
-- a snapshot ref under `refs/agent/snapshots/<session-id>`
-- zero or more snapshot commits
+- a session identifier (`<session-id>`)
+- a session ref under `refs/agent/sessions/<session-id>` holding zero or more
+  turn commits
+- an evidence ref under `refs/agent/evidence/<session-id>` holding zero or more
+  cumulative evidence commits
 
 A turn commit contains:
 
 - an empty tree
-- a structured transcript payload stored in the commit message body
-- one or two parents that connect the turn to prior session history and,
-  optionally, to ordinary branch history
+- a structured step-indexed trajectory payload stored in the commit message
+- one or two parents connecting the turn to prior session history and to
+  ordinary branch history
 
-A snapshot commit contains:
+An evidence commit contains:
 
-- a full Git tree snapshot of the repository worktree
-- a small commit message with a `Session: <session-id>` trailer
-- one or two parents that connect the snapshot to prior snapshot history and to
-  the corresponding turn
+- an empty tree
+- a human-readable, PR-pasteable CAFE(S) review summary in the commit message
+  with `[step]` citations and `Session:` / `Turn:` trailers
+- one or two parents connecting the evidence commit to prior evidence commits
+  and to ordinary branch history — **never** to turn commits
 
-A session ref may exist before the first turn is written. In that state, the
-ref points at the session base commit rather than at a turn commit. A snapshot
-ref does not exist until the first turn is recorded.
+Worktree snapshots (`refs/agent/snapshots/*`) are no longer written.
 
 ## Ref Namespace
 
-Turns are stored under:
-
 ```text
-refs/agent/sessions/<session-id>
+refs/agent/sessions/<session-id>   # full step-indexed transcript / trajectory
+refs/agent/evidence/<session-id>   # redacted, verified CAFE(S) review evidence
 ```
-
-Snapshots are stored under:
-
-```text
-refs/agent/snapshots/<session-id>
-```
-
-This keeps session history out of `refs/heads/` while still making both chains
-addressable by normal Git commands.
 
 ## Turn Commit Format
-
-A turn commit message consists of a summary line, zero or more tagged body
-blocks, and Git trailers:
 
 ```text
 {summary}
 
 <prompt>{...}</prompt>
+<thought>{...}</thought>
+<tool kind="{kind}" [name="..."] [target="..."] [exit="..."] [status="..."]>[summary]</tool>
 <response>{...}</response>
-<tool kind="{kind}" />
-...
 
 Session: {session-id}
 [Agent: {agent-name}]
+[Model: {model-id}]
 ```
 
-The format is intentionally a small XML-ish structure, not general XML. Tags
-are fixed, non-nested, and line-oriented so they can be parsed with a small
-parser.
+Requirements:
 
-The following requirements apply:
+- The subject line MUST be present and is informational only.
+- Entries are assigned deterministic 1-based global step indices `[1..N]` across
+  a session's chronological turns.
+- `Session: <session-id>` MUST appear as a trailer and match the ref name.
+- `Agent` and `Model` MAY appear as trailers.
 
-- The subject line MUST be present.
-- The subject line is informational only and MUST NOT be used for parsing or
-  session boundary detection.
-- The body consists of zero or more top-level tagged blocks.
-- `<prompt>` and `<response>` bodies are UTF-8 text.
-- `<tool>` entries record only the ACP tool kind.
-- `Session: <session-id>` MUST appear as a trailer and MUST match the ref name.
-- `Agent: <agent-name>` MAY appear as a trailer.
-
-## Snapshot Commit Format
-
-Snapshot commit messages are intentionally small:
+## Evidence Commit Format
 
 ```text
-snapshot
+evidence: {summary}
+
+A4 Provenance: {agent} · {model} · task "{prompt}" [1]
+
+Before the fix
+- N4 Context: Read unchanged README.md [2]
+- N5 Necessity: Failure reproduced before edit: `pytest` (exit 1) [3]
+
+During the fix
+- N2, N3 Rationale: {stated reasoning} [4-5] (agent's explanation)
+- N1 Alternatives: Revised `src/meta.py` after failed check [5, 7]
+- A1 Check modified: Agent edited check/test `repro.py` between check runs [6]
+
+After the fix
+- A1 Verification: Project check `pytest` passed (exit 0) [8]
+- A2 Impact: Searched references (4 hit(s), opened 2) [2]
+- A3 Claims: "Tests pass" supported [8-9]
+- N7 Scope: Patch mixes fix with non-fix file(s): repro.py [6, diff]
 
 Session: {session-id}
+Turn: {turn-oid}
+[Agent: {agent-name}]
+[Model: {model-id}]
 ```
 
-The subject line is informational. The `Session` trailer is required so
-first-parent snapshot walks have an explicit boundary.
+Requirements:
 
-## Snapshot Construction
-
-Every snapshot stores a full tree snapshot of the repository worktree at the
-time the snapshot is written.
-
-Snapshot construction follows these rules:
-
-- Read from the working tree, not from the Git index.
-- Respect repository-local ignore rules from `.gitignore`.
-- Respect `.git/info/exclude`.
-- Respect the user's global Git ignore configuration.
-- Include dotfiles unless they are ignored.
-- Exclude `.git`.
-- Exclude nested Git roots such as sub-repositories, linked worktrees, and
-  directories that contain nested Git metadata.
+- Every factual item cites 1-based trajectory step indices (`[k]` or `[a-b]`)
+  and/or `diff`.
+- Agent reasoning (`N2, N3 Rationale`) MUST carry the `(agent's explanation)`
+  epistemic label to distinguish stated rationale from observed tool evidence.
+- Verification items (`A1 Verification`) MUST distinguish project checks from
+  agent-written scripts/checks.
+- Secrets, private/internal URLs, local filesystem path prefixes, and the
+  configured `evidence.redact_patterns` MUST be redacted before writing to
+  `refs/agent/evidence/<session-id>`. Redaction runs over the full transcript
+  text before extraction, so truncated excerpts never cut a secret short of
+  its pattern.
+- Evidence MUST be verified against the redacted transcript before it is
+  written: every cited step exists and every quoted command, path, or excerpt
+  appears in a cited step.
 
 ## Parent Structure
 
-### Turn Parents
-
-Each turn commit may have one or two parents.
-
-Parent 0 is the session parent. It defines the first-parent turn chain and the
-default diff base for the turn. Parent 0 is:
-
-- the previous turn in the same session for later turns
-- the current branch `HEAD` for the first turn in a fresh session
-- the selected source turn for the first turn in a forked session
-
-Parent 1, when present, is the current branch `HEAD` at the moment the turn is
-written. Parent 1 links the turn to ordinary branch history without modifying
-the branch itself.
-
-If parent 0 and the current branch `HEAD` are the same commit, writers MUST
-omit the duplicate second parent.
-
-### Snapshot Parents
-
-The first snapshot in a session has one parent:
-
-- parent 0 is the corresponding turn
-
-Later snapshots have two parents:
-
-- parent 0 is the previous snapshot in the same session
-- parent 1 is the corresponding turn
-
-This yields a fully parent-linked DAG:
+Both chains anchor independently to branch commits:
 
 ```text
-refs/heads/main:              A <- B <- C
-                              ^    ^    ^
-refs/agent/sessions/s:        t1 <- t2 <- t3
-                              ^    ^    ^
-refs/agent/snapshots/s:       s1 <- s2 <- s3
+refs/heads/main:                  A  <--  B  <--  C
+                                  ^       ^       ^
+refs/agent/sessions/<session-id>: t1 <-- t2 <-- t3
+
+refs/heads/main:                  A  <--  B  <--  C
+                                  ^       ^       ^
+refs/agent/evidence/<session-id>: e1 <-- e2 <-- e3
 ```
 
-Turn refs reach branch commits. Snapshot refs reach snapshots, turns, and the
-branch commits that those turns reference.
-
-## Writing Turns and Snapshots
-
-When recording a new turn:
-
-1. Create the turn commit object first with its final parent list and turn
-   message, but do not move refs yet.
-2. Create the snapshot commit object from the current worktree tree, parented
-   to the new turn and, when present, the previous snapshot.
-3. Advance `refs/agent/snapshots/<session-id>`.
-4. Advance `refs/agent/sessions/<session-id>`.
-
-When rewriting the active turn:
-
-- preserve turn parent 0
-- refresh turn parent 1 to the current branch `HEAD` when `HEAD` has changed
-- preserve snapshot parent 0 when a previous snapshot exists
-- repoint the snapshot's turn parent to the rewritten turn
+- Turn parent 0 is the previous turn (or base `HEAD`/forked turn on the first
+  turn). Turn parent 1, when different from parent 0, is current branch `HEAD`.
+- Evidence parent 0 is the previous evidence commit (or current branch `HEAD` on
+  the first evidence commit). Evidence parent 1, when different from parent 0,
+  is current branch `HEAD`.
 
 ## Rebase and Commit Rewriting
 
-When branch history is rewritten (`git rebase`, `git commit --amend`, or any
-other operation that updates `refs/heads/*` with new commit SHAs), Concats
-mirrors the rewrite onto session and snapshot chains through a
-`post-rewrite` git hook. The hook receives a map of old-to-new commit OIDs
-and the `concats rewrite` subcommand rebuilds affected refs.
+When branch history is rewritten (`git rebase`, `git commit --amend`), a
+managed `post-rewrite` git hook invokes `concats rewrite`, which mirrors the
+old-to-new OID map bottom-up onto both `refs/agent/sessions/*` and
+`refs/agent/evidence/*`. Evidence commits also refresh their `Turn:` trailer
+when the referenced turn commit was rewritten in the same pass. Dropped anchors
+are preserved as orphans and reported as warnings.
 
-The rewrite is bottom-up: turns in each session are processed from base to
-tip, so when a turn is reconstructed its previous-turn parent already
-reflects any upstream rewrite performed in the same pass. Trees, authors,
-committers, and commit messages are preserved verbatim; only parents are
-remapped. Sessions whose turns reference none of the rewritten commits are
-left untouched. Running the hook twice with the same input is a no-op.
+## Git Tooling and Transport Implications
 
-Dropped anchors — commits absent from the rewrite map, typically the result
-of an interactive rebase that removed a commit outright — are left in place
-as orphans rather than substituted. The turn was authored against that
-exact commit, and silently substituting a nearest ancestor would corrupt
-the recorded diff base. The session ref keeps orphan objects reachable
-(matching the auditability drawback already documented). Callers may emit a
-warning so users know the anchor is no longer reachable from the working
-branch.
+Because both chains anchor to branch commits with native Git parent pointers:
 
-## Loading and Traversal
-
-Turn loading works as follows:
-
-1. Resolve `refs/agent/sessions/<session-id>`.
-2. If the ref tip is not a turn payload whose `Session: <session-id>` trailer
-   matches `<session-id>`, the session currently has zero turns.
-3. Otherwise, start at the tip turn commit.
-4. Walk only the first-parent chain toward older commits.
-5. Keep commits only while the decoded turn payload exists and its `Session`
-   trailer matches `<session-id>`.
-6. Stop at the first parent that fails either check, then reverse the collected
-   turns for chronological presentation.
-
-Snapshot loading uses the snapshot ref and first-parent traversal. Because
-parent 0 on later snapshots is always the previous snapshot, standard Git
-commands such as `git log --ancestry-path` can walk the snapshot chain.
-
-Turn-to-snapshot lookup works by resolving `refs/agent/snapshots/<session-id>`
-and walking the first-parent snapshot chain until the snapshot whose turn
-parent matches the requested turn.
-
-## Diff and Restore
-
-Restoring a turn uses the matching snapshot tree, not the turn tree.
-
-Diffing a turn works like this:
-
-- if turn parent 0 is another turn, diff the current turn's snapshot tree
-  against the previous turn's snapshot tree
-- otherwise, diff the current turn's snapshot tree against turn parent 0's
-  commit tree
-
-This keeps "show me what this turn changed" aligned with the recorded worktree
-state.
-
-## Git Tooling Implications
-
-Because structure is expressed through parent pointers, standard Git traversal
-works directly on the recorded history:
-
-- `git log --graph --all --oneline`
-- `git log --ancestry-path <turn>..refs/agent/snapshots/<session-id>`
-- `git for-each-ref --contains <commit>`
-- `git merge-base`
-
-NOTE: `git branch --contains` is not sufficient here because it enumerates branches,
-not arbitrary custom refs such as `refs/agent/sessions/*`.
-
-## Transport Implications
-
-Pushing only `refs/agent/sessions/<session-id>` transfers the turn commits and
-any branch commits they reach, but not the snapshot ref or the snapshot commits
-that descend from those turns.
-
-Pushing `refs/agent/snapshots/<session-id>` transfers the full connected graph
-reachable from the snapshot tip: snapshots, turns, and the branch commits
-reachable from those turns.
-
-This means snapshot sync is intentional and separable, while still keeping the
-graph structure native to Git.
-
-## Drawbacks
-
-- Session refs can keep rewritten branch commits reachable, which is useful for
-  auditability but means those commits are not immediately GCible by Git.
-- Custom refs remain less visible than ordinary branches in some hosting and UI
-  surfaces.
-
-## Alternatives
-
-- Store snapshot OIDs in commit messages or trailers.
-  This was rejected because Git would not understand the relationship as graph
-  structure.
-- Store snapshot linkage in a turn tree manifest.
-  This was rejected because parentage already expresses the structure more
-  directly.
-- Store session turns on ordinary branches.
-  This was rejected because it would mix generated session history with user
-  branch history.
-- Store session metadata in SQLite or another sidecar database.
-  This was rejected because it adds extra infrastructure and loses the
-  transport and inspection benefits of Git-native objects.
+- `git for-each-ref --contains <commit>` finds both session and evidence refs.
+- `concats evidence <base>..HEAD` gathers all evidence anchored to a branch diff.
+- `git push <remote> 'refs/agent/evidence/<session-id>'` publishes redacted
+  review evidence without transferring raw transcripts.
+- `git push <remote> 'refs/agent/sessions/<session-id>'` publishes full
+  transcripts independently.

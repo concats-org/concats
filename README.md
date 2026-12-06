@@ -7,39 +7,74 @@ When you pair with a coworker — whiteboarding an approach, talking through tra
 
 An increasing share of that work now happens in conversations with AI. One describes a problem, iterates on an approach, arrives at a solution but then the conversation goes into the void. The code lands in a commit, but the thinking behind it is lost. But it belongs to the code, not the chat log.
 
-Software engineering was always more than syntax. In a world where more of the writing-code part is handled by AI, the thinking matters *more*, not less — and right now, we're losing most of it. This is an attempt to fix that. Concats records agent sessions — prompts, responses, and repository state at each step — and stores them as part of the project's history, where they can be reviewed, learned from, and built upon.
+Software engineering was always more than syntax. In a world where more of the writing-code part is handled by AI, the thinking matters *more*, not less — and right now, we're losing most of it. This is an attempt to fix that. Concats records agent sessions — prompts, reasoning, tool calls, and responses — and stores them as part of the project's history, where they can be reviewed, learned from, and built upon.
+
+Alongside each session, Concats extracts redacted **CAFE(S) review evidence** (per [arXiv:2611.40622](https://arxiv.org/abs/2611.40622)) onto a separate ref that can be pushed without the full transcript.
 
 ## Getting Started
 
-### Claude Code Hooks
-
-If you're already using [Claude Code](https://docs.anthropic.com/en/docs/claude-code), the fastest way to start is via hooks:
+Initialize Concats in a Git repository to install hooks for detected coding agents and the `post-rewrite` Git hook (so rebases and amends keep session and evidence refs anchored):
 
 ```sh
-concats hooks install
+concats init
 ```
 
-This registers Concats with Claude Code's hook system. From here on, every session is recorded automatically — prompts, responses, and repository snapshots at each step. Just use Claude Code as you normally would.
-
-> **Note:** This currently overrides existing hook settings in `.claude/settings.json`.
-
-### Terminal Interface (ACP)
-
-Concats also ships a terminal UI that connects to agents via the [Agent Client Protocol](https://agentclientprotocol.com):
+Or manage individual agents explicitly:
 
 ```sh
-concats run
+concats hooks install claude codex
+concats hooks status
 ```
-
-This gives you an interactive session with an agent while recording everything in the background. You can also browse past sessions, inspect individual turns, and fork from any point to try a different approach.
 
 ## How Recording Works
 
-At each turn, Concats records the transcript as a lightweight session commit and stores the full repository state as a separate snapshot commit (respecting `.gitignore`).
+Concats writes two parallel, empty-tree Git histories anchored to your branch commits and **never touches your working branch**:
 
-Turns live under `refs/agent/sessions/<session-id>`. Snapshots live under `refs/agent/snapshots/<session-id>`. The two histories are parent-linked so normal Git graph tooling can traverse from user commits to turns to snapshots. Concats **never touches your working branch**. It doesn't stage files, it doesn't commit to your branch. Your branches, your PRs, your commits — all yours.
+- **`refs/agent/sessions/<session-id>`** — the full step-indexed trajectory (`<prompt>`, `<thought>`, `<tool>`, `<response>`, plus `Agent`/`Model` trailers).
+- **`refs/agent/evidence/<session-id>`** — cumulative, redacted CAFE(S) review evidence citing exact `[step]` indices (`A4 Provenance`, `N4 Context`, `N5 Necessity`, `N2/N3 Rationale`, `N1 Alternatives`, `A1 Check modified` & `A1 Verification`, `A2 Impact`, `A3 Claims`, `N7 Scope`).
 
-When you fork from a turn, Concats restores the working directory from that turn's snapshot, starts a new session, and appends a short note linking back to the original when you prompt the agent. That's enough for an agent to look up what happened before, so you can say "continue, but watch out for X" and it picks up where things left off.
+Because `refs/agent/evidence/*` has no Git parent edge to `refs/agent/sessions/*`, you can push review evidence without the full transcript. Evidence still quotes short excerpts of it (the first prompt, the agent's reasoning, commands and their output), redacted for secrets, private URLs, local paths, and any `evidence.redact_patterns` in `~/.config/concats/config.toml`. Redaction is pattern-based, so read the evidence before you push it:
+
+```sh
+# Push redacted review evidence (not the full transcript)
+git push origin 'refs/agent/evidence/<session-id>'
+
+# Push full transcripts separately
+git push origin 'refs/agent/sessions/<session-id>'
+```
+
+## Inspecting Sessions and Evidence
+
+```sh
+# List sessions (optionally filtered to those reaching a commit/branch)
+concats sessions
+concats sessions HEAD
+
+# View step-indexed turn history
+concats log <session-id>
+
+# View, verify, or export CAFE(S) review evidence
+concats evidence <session-id> --verify
+concats evidence <session-id> --markdown
+concats evidence main..HEAD --markdown
+concats evidence <session-id> --rebuild --base main
+```
+
+Standard Git tooling also works directly:
+
+```sh
+git show refs/agent/evidence/<session-id>
+git for-each-ref --contains HEAD
+```
+
+### Cleaning Up Old Snapshot Refs
+
+Concats no longer takes worktree snapshots (`refs/agent/snapshots/*`). If you have snapshot refs from an earlier version, remove them and reclaim disk space with:
+
+```sh
+git for-each-ref --format='delete %(refname)' refs/agent/snapshots/ | git update-ref --stdin
+git gc --prune=now
+```
 
 ## Status
 

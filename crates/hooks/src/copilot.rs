@@ -22,7 +22,7 @@ impl crate::Agent for CopilotAgent {
             event.ok_or_else(|| Error::session(format!("{AGENT} requires an event name")))?;
         crate::dispatch_simple("Copilot", "copilot-default", event, payload_json, |event| {
             match event {
-                "PostToolUse" => Ok(HandlerAction::FilesChanged),
+                "PostToolUse" => Ok(HandlerAction::ToolUsed),
                 "PreToolUse" => Ok(HandlerAction::Ignore),
                 _ => Err(Error::session(format!(
                     "unknown Copilot hook event: {event}"
@@ -31,14 +31,12 @@ impl crate::Agent for CopilotAgent {
         })
     }
 
-    fn install(&self, binary: &Path, scope: &InstallScope) -> Result<()> {
-        let _ = scope;
+    fn install(&self, binary: &Path, _: &InstallScope) -> Result<()> {
         let path = config_path()?;
         write_config(&path, binary)
     }
 
-    fn uninstall(&self, scope: &InstallScope) -> Result<()> {
-        let _ = scope;
+    fn uninstall(&self, _: &InstallScope) -> Result<()> {
         let path = config_path()?;
         if path.exists() {
             std::fs::remove_file(&path)?;
@@ -46,16 +44,16 @@ impl crate::Agent for CopilotAgent {
         Ok(())
     }
 
-    fn is_installed(&self, scope: &InstallScope) -> bool {
-        let _ = scope;
-        config_path().ok().is_some_and(|p| p.exists())
+    fn is_installed(&self, _: &InstallScope) -> bool {
+        config_path().is_ok_and(|p| p.exists())
     }
 }
 
+// NOTE: the config's content, tested at a temp path; install only says where it lives.
+// coland-ignore: @coland/single_caller_private_function
 fn write_config(path: &Path, binary: &Path) -> Result<()> {
     let bin = binary.display();
     let config = serde_json::json!({
-        "PreToolUse": [format!("{bin} hook copilot PreToolUse")],
         "PostToolUse": [format!("{bin} hook copilot PostToolUse")]
     });
     json_config::write(path, &config)
@@ -84,23 +82,8 @@ mod tests {
             write_config(&path, Path::new("concats")).unwrap();
 
             let data = std::fs::read_to_string(&path).unwrap();
-            assert!(data.contains("concats hook copilot PreToolUse"));
+            assert!(!data.contains("concats hook copilot PreToolUse"));
             assert!(data.contains("concats hook copilot PostToolUse"));
-        }
-    }
-
-    mod uninstall {
-        use super::*;
-
-        #[test]
-        fn removes_config_file() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("concats.json");
-            write_config(&path, Path::new("concats")).unwrap();
-            assert!(path.exists());
-
-            std::fs::remove_file(&path).unwrap();
-            assert!(!path.exists());
         }
     }
 }

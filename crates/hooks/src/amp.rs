@@ -30,26 +30,23 @@ impl crate::Agent for AmpAgent {
                 "session.start" => Ok(HandlerAction::SessionStarted),
                 "agent.start" => Ok(HandlerAction::PromptSubmitted),
                 "agent.end" => Ok(HandlerAction::Stop),
-                "tool.result" => Ok(HandlerAction::FilesChanged),
+                "tool.result" => Ok(HandlerAction::ToolUsed),
                 "tool.call" => Ok(HandlerAction::Ignore),
                 _ => Err(Error::session(format!("unknown Amp hook event: {event}"))),
             },
         )
     }
 
-    fn install(&self, binary: &Path, scope: &InstallScope) -> Result<()> {
-        let _ = scope;
+    fn install(&self, binary: &Path, _: &InstallScope) -> Result<()> {
         plugin::write(&plugin_path()?, PLUGIN_TEMPLATE, binary)
     }
 
-    fn uninstall(&self, scope: &InstallScope) -> Result<()> {
-        let _ = scope;
+    fn uninstall(&self, _: &InstallScope) -> Result<()> {
         plugin::remove(&plugin_path()?)
     }
 
-    fn is_installed(&self, scope: &InstallScope) -> bool {
-        let _ = scope;
-        plugin_path().ok().is_some_and(|p| plugin::exists(&p))
+    fn is_installed(&self, _: &InstallScope) -> bool {
+        plugin_path().is_ok_and(|p| plugin::exists(&p))
     }
 }
 
@@ -83,21 +80,6 @@ mod tests {
             let data = std::fs::read_to_string(&path).unwrap();
             assert!(data.contains("const BINARY = \"/usr/bin/concats\""));
             assert!(!data.contains("{{BINARY_PATH}}"));
-        }
-    }
-
-    mod uninstall {
-        use super::*;
-
-        #[test]
-        fn removes_plugin() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("concats.ts");
-            plugin::write(&path, PLUGIN_TEMPLATE, Path::new("concats")).unwrap();
-            assert!(path.exists());
-
-            plugin::remove(&path).unwrap();
-            assert!(!path.exists());
         }
     }
 }

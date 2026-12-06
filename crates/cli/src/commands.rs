@@ -2,13 +2,12 @@ use std::{
     collections::HashMap,
     io::{self, BufRead},
     path::{Path, PathBuf},
+    process::ExitCode,
     rc::Rc,
 };
 
 use concats_core::{
-    Oid, Repository,
-    diff::{self, DiffStatus},
-    rewrite,
+    Repository, evidence, rewrite,
     session::{self, Session},
     turn::{self, Turn, TurnEntryKind},
 };
@@ -23,7 +22,11 @@ type HookAgent = &'static dyn concats_hooks::Agent;
 /// # Errors
 ///
 /// Returns an error if the selected subcommand fails.
-pub fn run(cli: Cli) -> miette::Result<()> {
+pub fn run(cli: Cli) -> miette::Result<ExitCode> {
+    session_command(cli).map(|()| ExitCode::SUCCESS)
+}
+
+fn session_command(cli: Cli) -> miette::Result<()> {
     match cli.command {
         Some(Commands::Init { path }) => run_init(path.as_deref()),
         Some(Commands::Hook {
@@ -37,16 +40,34 @@ pub fn run(cli: Cli) -> miette::Result<()> {
             count,
             workspace,
         }) => run_log(&session_ref, count, workspace),
-        Some(Commands::Checkout {
-            session_ref,
-            force,
-            quiet,
-            workspace,
-        }) => run_checkout(&session_ref, force, quiet, workspace),
         Some(Commands::Sessions {
             session_ref,
             workspace,
         }) => run_sessions_list(session_ref.as_deref(), workspace),
+        Some(Commands::Evidence {
+            target,
+            rebuild,
+            base,
+            verify,
+            markdown,
+            json,
+            workspace,
+        }) => {
+            let repo = open_repo(workspace)?;
+            let commits =
+                resolve_evidence_targets(&repo, target.as_deref(), rebuild, base.as_deref())?;
+            if verify && !commits.is_empty() {
+                verify_evidence_commits(&repo, &commits)?;
+            }
+            let format = if json {
+                EvidenceFormat::Json
+            } else if markdown {
+                EvidenceFormat::Markdown
+            } else {
+                EvidenceFormat::Plain
+            };
+            print_evidence(&commits, format)
+        }
         Some(Commands::Rewrite { kind, workspace }) => run_rewrite(kind.as_deref(), workspace),
         None => {
             use clap::CommandFactory;
@@ -108,7 +129,7 @@ pub fn run_hooks_action(action: HooksAction) -> miette::Result<()> {
 fn run_init(path: Option<&Path>) -> miette::Result<()> {
     let root = concats_hooks::find_worktree_root(path)
         .map_err(|error| miette::miette!("not inside a git repository: {error}"))?;
-    let binary = concats_hooks::helpers::binary_path().map_err(|e| miette::miette!("{e}"))?;
+    let binary = std::env::current_exe().map_err(concats_core::error::Error::from)?;
 
     let detected: Vec<HookAgent> = all_agents()
         .iter()
@@ -127,21 +148,19 @@ fn run_init(path: Option<&Path>) -> miette::Result<()> {
         &detected,
         &InstallScope::Project { root: root.clone() },
         &binary,
-    );
+    )?;
     install_post_rewrite_hook(&root, &binary);
     Ok(())
 }
 
 fn install_post_rewrite_hook(worktree_root: &Path, binary: &Path) {
-    let Ok(repo) = git2::Repository::discover(worktree_root) else {
+    let Ok(repo) = gix::discover(worktree_root) else {
         eprintln!("warning: could not locate git directory for post-rewrite hook");
         return;
     };
-    // NOTE: For linked worktrees, repo.path() returns
-    // .git/worktrees/<name>/, but git executes hooks from the common gitdir.
-    // commondir() points at the shared directory in both regular and linked
-    // worktrees.
-    match git_hook::install(repo.commondir(), binary) {
+    // NOTE: For linked worktrees, repo.git_dir() returns .git/worktrees/<name>/,
+    // but git executes hooks from the common gitdir.
+    match git_hook::install(repo.common_dir(), binary) {
         Ok(git_hook::HookStatus::Managed) => {
             eprintln!("post-rewrite hook installed");
         }
@@ -158,29 +177,35 @@ fn install_post_rewrite_hook(worktree_root: &Path, binary: &Path) {
 }
 
 fn run_hooks_install(agents: &[String], scope: &InstallScope) -> miette::Result<()> {
-    let binary = concats_hooks::helpers::binary_path()?;
+    let binary = std::env::current_exe().map_err(concats_core::error::Error::from)?;
     let targets = agents
         .iter()
         .map(|name| resolve_agent(name))
         .collect::<miette::Result<Vec<_>>>()?;
-    install_hooks(&targets, scope, &binary);
-    Ok(())
+    install_hooks(&targets, scope, &binary)
 }
 
-fn install_hooks(targets: &[HookAgent], scope: &InstallScope, binary: &Path) {
+fn install_hooks(targets: &[HookAgent], scope: &InstallScope, binary: &Path) -> miette::Result<()> {
     let mut installed = Vec::new();
+    let mut failed = Vec::new();
     for &agent in targets {
         match agent.install(binary, scope) {
             Ok(()) => installed.push(agent.name()),
-            Err(error) => eprintln!("warning: failed to install hooks for {agent}: {error}"),
+            Err(error) => {
+                eprintln!("warning: failed to install hooks for {agent}: {error}");
+                failed.push(agent.name());
+            }
         }
     }
 
     if installed.is_empty() {
-        eprintln!("no agents were installed");
-    } else {
-        eprintln!("hooks installed for: {}", installed.join(", "));
+        return Err(miette::miette!(
+            "failed to install hooks for: {}",
+            failed.join(", ")
+        ));
     }
+    eprintln!("hooks installed for: {}", installed.join(", "));
+    Ok(())
 }
 
 fn run_hooks_uninstall(agents: &[String], scope: &InstallScope) -> miette::Result<()> {
@@ -235,15 +260,13 @@ fn resolve_scope(path: Option<PathBuf>, global: bool) -> miette::Result<InstallS
 }
 
 fn resolve_agent(name: &str) -> miette::Result<HookAgent> {
-    find_agent(name).ok_or_else(|| unknown_agent_error(name))
-}
-
-fn unknown_agent_error(name: &str) -> miette::Report {
-    let names: Vec<_> = all_agents().iter().map(|agent| agent.name()).collect();
-    miette::miette!(
-        "unknown agent: {name}. Expected one of: {}",
-        names.join(", ")
-    )
+    find_agent(name).ok_or_else(|| {
+        let names: Vec<_> = all_agents().iter().map(|agent| agent.name()).collect();
+        miette::miette!(
+            "unknown agent: {name}. Expected one of: {}",
+            names.join(", ")
+        )
+    })
 }
 
 fn run_sessions_list(filter_ref: Option<&str>, workspace: Option<PathBuf>) -> miette::Result<()> {
@@ -280,6 +303,11 @@ fn run_sessions_list(filter_ref: Option<&str>, workspace: Option<PathBuf>) -> mi
             turns.len(),
         );
     }
+    println!(
+        "\npush with git:\n  \
+         git push <remote> 'refs/agent/evidence/<id>'   (redacted review evidence only)\n  \
+         git push <remote> 'refs/agent/sessions/<id>'   (full transcript)"
+    );
 
     Ok(())
 }
@@ -301,42 +329,41 @@ fn run_rewrite(_kind: Option<&str>, workspace: Option<PathBuf>) -> miette::Resul
         eprintln!(
             "rewrote {} ({} -> {})",
             update.name,
-            update.old_tip.short(),
-            update.new_tip.short()
+            update.old_tip.to_hex_with_len(7),
+            update.new_tip.to_hex_with_len(7),
         );
     }
-    for update in &report.snapshots {
+    for update in &report.evidence {
         eprintln!(
             "rewrote {} ({} -> {})",
             update.name,
-            update.old_tip.short(),
-            update.new_tip.short()
+            update.old_tip.to_hex_with_len(7),
+            update.new_tip.to_hex_with_len(7),
         );
     }
     for dropped in &report.dropped_anchors {
         eprintln!(
-            "warning: turn {} still anchors on orphaned commit {}",
-            dropped.turn.short(),
-            dropped.parent.short()
+            "warning: {} still anchors on orphaned commit {}",
+            dropped.commit.to_hex_with_len(7),
+            dropped.parent.to_hex_with_len(7),
         );
     }
-
     Ok(())
 }
 
-fn parse_rewrite_pairs<R: BufRead>(reader: R) -> miette::Result<HashMap<Oid, Oid>> {
+fn parse_rewrite_pairs<R: BufRead>(
+    reader: R,
+) -> miette::Result<HashMap<gix::ObjectId, gix::ObjectId>> {
     let mut pairs = HashMap::new();
     for line in reader.lines() {
-        let line = line.map_err(|e| miette::miette!("failed to read stdin: {e}"))?;
+        let line = line.map_err(|e| miette::miette!("failed to read post-rewrite stdin: {e}"))?;
         let mut parts = line.split_whitespace();
         let (Some(old), Some(new)) = (parts.next(), parts.next()) else {
             continue;
         };
-        let old_oid: Oid = old
-            .parse()
+        let old_oid = gix::ObjectId::from_hex(old.as_bytes())
             .map_err(|e| miette::miette!("invalid old OID '{old}': {e}"))?;
-        let new_oid: Oid = new
-            .parse()
+        let new_oid = gix::ObjectId::from_hex(new.as_bytes())
             .map_err(|e| miette::miette!("invalid new OID '{new}': {e}"))?;
         pairs.insert(old_oid, new_oid);
     }
@@ -356,62 +383,57 @@ fn run_log(
     let resolved = resolve_session_ref(&repo, session_ref)?;
     let turns = turn::list(&resolved.session).map_err(|e| miette::miette!("{e}"))?;
 
-    // Slice: up to the resolved turn (inclusive), then optionally tail by -n.
     let end = turns.len() - resolved.offset_from_tip;
     let visible = &turns[..end];
-    let visible = match count {
-        Some(n) => &visible[visible.len().saturating_sub(n)..],
-        None => visible,
+    let skip = match count {
+        Some(n) => visible.len().saturating_sub(n),
+        None => 0,
     };
+    let mut step_offset: usize = visible[..skip].iter().map(|t| t.entries().len()).sum();
 
     println!("session {} ({} turns)\n", resolved.session.id, turns.len());
 
-    for turn in visible {
-        print_turn(&resolved.session, turn);
+    for turn in &visible[skip..] {
+        print_turn(turn, &mut step_offset);
     }
 
     Ok(())
 }
 
-fn print_turn(session: &Session, turn: &Turn) {
+fn print_turn(turn: &Turn, step_offset: &mut usize) {
     let ts = turn
         .created_at
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| turn.created_at.unix_timestamp().to_string());
-    println!("turn {} {ts}", turn.oid.short());
+    println!("turn {} {ts}", turn.oid.to_hex_with_len(7));
 
     for entry in turn.entries() {
+        *step_offset += 1;
+        let step = *step_offset;
         match &entry.kind {
             TurnEntryKind::Prompt { text } => {
-                println!("  > {text}");
+                println!("  [{step}] > {text}");
             }
-            TurnEntryKind::Response { text } => {
-                for line in text.lines() {
-                    println!("  {line}");
+            TurnEntryKind::Thought { text } => {
+                println!("  [{step}] ~ {text}");
+            }
+            TurnEntryKind::ToolCall(call) => {
+                let target = call.target.as_deref().unwrap_or("");
+                match call.exit_code {
+                    Some(code) => println!("  [{step}] [{}] {target} (exit {code})", call.kind),
+                    None if target.is_empty() => println!("  [{step}] [{}]", call.kind),
+                    None => println!("  [{step}] [{}] {target}", call.kind),
                 }
             }
-            TurnEntryKind::ToolCall { kind } => {
-                println!("  tool {kind}");
+            TurnEntryKind::Response { text } => {
+                for (i, line) in text.lines().enumerate() {
+                    if i == 0 {
+                        println!("  [{step}] {line}");
+                    } else {
+                        println!("      {line}");
+                    }
+                }
             }
-        }
-    }
-
-    if let Ok(diffs) = diff::for_turn(session, turn)
-        && !diffs.is_empty()
-    {
-        println!();
-        for file in &diffs {
-            let icon = match &file.status {
-                DiffStatus::Added => "A",
-                DiffStatus::Modified => "M",
-                DiffStatus::Deleted => "D",
-                DiffStatus::Renamed { .. } => "R",
-            };
-            let path = match &file.status {
-                DiffStatus::Renamed { old_path } => format!("{old_path} -> {}", file.path),
-                _ => file.path.clone(),
-            };
-            println!("  {icon} {path}");
         }
     }
 
@@ -419,58 +441,161 @@ fn print_turn(session: &Session, turn: &Turn) {
 }
 
 // ---------------------------------------------------------------------------
-// concats checkout
+// concats evidence
 // ---------------------------------------------------------------------------
 
-fn run_checkout(
-    session_ref: &str,
-    force: bool,
-    quiet: bool,
-    workspace: Option<PathBuf>,
-) -> miette::Result<()> {
-    let repo = open_repo(workspace)?;
-    let resolved = resolve_session_ref(&repo, session_ref)?;
+#[derive(Clone, Copy)]
+enum EvidenceFormat {
+    Plain,
+    Markdown,
+    Json,
+}
 
-    if let Err(e) = turn::restore(&resolved.session, &resolved.turn, force) {
-        if let concats_core::error::Error::RestoreConflict { paths } = &e {
-            let listing = paths
-                .iter()
-                .take(20)
-                .map(|p| format!("  {p}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let suffix = if paths.len() > 20 {
-                format!("\n  ... and {} more", paths.len() - 20)
+fn print_evidence(
+    commits: &[evidence::EvidenceCommit],
+    format: EvidenceFormat,
+) -> miette::Result<()> {
+    if commits.is_empty() {
+        println!("no evidence found (record a session, or pass --rebuild)");
+        return Ok(());
+    }
+
+    if matches!(format, EvidenceFormat::Json) {
+        let messages: Vec<_> = commits
+            .iter()
+            .map(evidence::EvidenceCommit::message)
+            .collect();
+        let rendered = serde_json::to_string_pretty(&messages)
+            .map_err(|e| miette::miette!("failed to serialize evidence: {e}"))?;
+        println!("{rendered}");
+        return Ok(());
+    }
+
+    for (index, commit) in commits.iter().enumerate() {
+        if index > 0 {
+            println!("\n---\n");
+        }
+        match format {
+            EvidenceFormat::Markdown => println!("{}", commit.message().render_markdown()),
+            EvidenceFormat::Plain => println!("{}", commit.message()),
+            EvidenceFormat::Json => unreachable!("handled above"),
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_evidence_targets(
+    repo: &Rc<Repository>,
+    target: Option<&str>,
+    rebuild: bool,
+    base: Option<&str>,
+) -> miette::Result<Vec<evidence::EvidenceCommit>> {
+    let target = target.unwrap_or("HEAD");
+    let redact_patterns = concats_config::load_config()?.evidence.redact_patterns;
+    let explicit_base = base.map(|b| revparse_oid(repo, b)).transpose()?;
+    let diff_to_head = explicit_base
+        .map(|base| revparse_oid(repo, "HEAD").map(|head| base..head))
+        .transpose()?;
+
+    if let Some((base_spec, head_spec)) = target.split_once("..") {
+        let base_oid = revparse_oid(
+            repo,
+            if base_spec.is_empty() {
+                "HEAD"
             } else {
-                String::new()
-            };
-            return Err(miette::miette!(
-                "checkout would overwrite local changes in {} file{}:\n\
-                 {listing}{suffix}\n\n\
-                 use --force to discard these changes",
-                paths.len(),
-                if paths.len() == 1 { "" } else { "s" },
+                base_spec
+            },
+        )?;
+        let range_head = revparse_oid(
+            repo,
+            if head_spec.is_empty() {
+                "HEAD"
+            } else {
+                head_spec
+            },
+        )?;
+        if rebuild {
+            let sessions = session::for_range(repo, base_oid, range_head)
+                .map_err(|e| miette::miette!("{e}"))?;
+            let diff = explicit_base.unwrap_or(base_oid)..range_head;
+            return rebuild_sessions(&sessions, Some(&diff), &redact_patterns);
+        }
+        return evidence::for_range(repo, base_oid, range_head).map_err(|e| miette::miette!("{e}"));
+    }
+
+    if let Ok(session_id) = target.parse::<concats_core::SessionId>() {
+        if rebuild && let Ok(session) = session::open(Rc::clone(repo), session_id.as_ref()) {
+            return rebuild_sessions(&[session], diff_to_head.as_ref(), &redact_patterns);
+        }
+        // NOTE: Showing evidence never writes it; a session without evidence
+        // yet needs an explicit --rebuild.
+        if let Some(ev) = evidence::latest(repo, &session_id).map_err(|e| miette::miette!("{e}"))? {
+            return Ok(vec![ev]);
+        }
+        if session::open(Rc::clone(repo), session_id.as_ref()).is_ok() {
+            return Ok(Vec::new());
+        }
+    }
+
+    let oid = revparse_oid(repo, target)?;
+    if rebuild {
+        let sessions = session::containing(repo, oid).map_err(|e| miette::miette!("{e}"))?;
+        return rebuild_sessions(&sessions, diff_to_head.as_ref(), &redact_patterns);
+    }
+    evidence::containing(repo, oid).map_err(|e| miette::miette!("{e}"))
+}
+
+fn rebuild_sessions(
+    sessions: &[Session],
+    diff: Option<&std::ops::Range<gix::ObjectId>>,
+    redact_patterns: &[String],
+) -> miette::Result<Vec<evidence::EvidenceCommit>> {
+    let mut rebuilt = Vec::new();
+    for session in sessions {
+        if let Some(ev) = evidence::build_and_write(session, diff.cloned(), redact_patterns)
+            .map_err(|e| miette::miette!("{e}"))?
+        {
+            rebuilt.push(ev);
+        }
+    }
+    Ok(rebuilt)
+}
+
+fn verify_evidence_commits(
+    repo: &Rc<Repository>,
+    commits: &[evidence::EvidenceCommit],
+) -> miette::Result<()> {
+    let mut failures = Vec::new();
+    for ev in commits {
+        let session = session::open(Rc::clone(repo), ev.session_id().as_ref()).map_err(|e| {
+            miette::miette!(
+                "cannot verify evidence for {}: local transcript ref missing ({e})",
+                ev.session_id()
+            )
+        })?;
+        let turns: Vec<_> = turn::list(&session)
+            .map_err(|e| miette::miette!("{e}"))?
+            .into_iter()
+            .map(|t| t.message().clone())
+            .collect();
+        let report = evidence::verify(ev.message(), &turns);
+        for issue in report.issues {
+            failures.push(format!(
+                "{} [{}]: {}",
+                ev.session_id(),
+                issue.need.label(),
+                issue.message
             ));
         }
-        return Err(miette::miette!("{e}"));
     }
 
-    if !quiet {
-        let ref_display = if resolved.offset_from_tip > 0 {
-            format!("{}~{}", resolved.session.id, resolved.offset_from_tip)
-        } else {
-            resolved.session.id.to_string()
-        };
-        println!(
-            "Checked out turn {} (from session {}).\n\n\
-             Continue from this point. To see the full conversation up to here:\n  \
-             concats log {ref_display}\n\n\
-             The working tree has been restored to the state at this turn.",
-            resolved.turn.oid.short(),
-            resolved.session.id,
-        );
+    if !failures.is_empty() {
+        return Err(miette::miette!(
+            "evidence verification failed:\n  {}",
+            failures.join("\n  ")
+        ));
     }
-
     Ok(())
 }
 
@@ -480,29 +605,25 @@ fn run_checkout(
 
 struct ResolvedRef {
     session: Session,
-    turn: Turn,
     offset_from_tip: usize,
 }
 
 fn resolve_session_ref(repo: &Rc<Repository>, input: &str) -> miette::Result<ResolvedRef> {
     let (name, offset) = parse_tilde_suffix(input);
 
-    // Try session-name resolution first.
     if let Ok(session) = session::open(Rc::clone(repo), name) {
         let turns = turn::list(&session).map_err(|e| miette::miette!("{e}"))?;
         if turns.is_empty() {
             return Err(miette::miette!("session '{name}' has no turns"));
         }
-        let index = turns.len().checked_sub(1 + offset).ok_or_else(|| {
-            miette::miette!(
+        if offset >= turns.len() {
+            return Err(miette::miette!(
                 "offset ~{offset} out of range; session '{name}' has {} turns",
                 turns.len()
-            )
-        })?;
-        let turn = turns[index].clone();
+            ));
+        }
         return Ok(ResolvedRef {
             session,
-            turn,
             offset_from_tip: offset,
         });
     }
@@ -513,36 +634,31 @@ fn resolve_session_ref(repo: &Rc<Repository>, input: &str) -> miette::Result<Res
         ));
     }
 
-    // Bare SHA prefix — search across all sessions. Runs before the revparse
-    // fallback so an explicit turn SHA always resolves to the requested turn,
-    // not to its enclosing session's tip.
     let sessions = session::list(repo).map_err(|e| miette::miette!("{e}"))?;
-    for session in &sessions {
-        let Ok(turns) = turn::list(session) else {
+    for session in sessions {
+        let Ok(turns) = turn::list(&session) else {
             continue;
         };
-        for (i, turn) in turns.iter().enumerate() {
-            if turn.oid.to_string().starts_with(input) {
-                return Ok(ResolvedRef {
-                    session: session.clone(),
-                    turn: turn.clone(),
-                    offset_from_tip: turns.len() - 1 - i,
-                });
-            }
+        let count = turns.len();
+        if let Some(i) = turns
+            .iter()
+            .position(|turn| turn.oid.to_string().starts_with(input))
+        {
+            return Ok(ResolvedRef {
+                session,
+                offset_from_tip: count - 1 - i,
+            });
         }
     }
 
-    // Try git revparse (branch, tag, HEAD-ish, full non-turn SHA) — if it
-    // resolves and a session reaches it, use the newest such session's tip.
     if let Ok(oid) = revparse_oid(repo, input)
         && let Ok(sessions) = session::containing(repo, oid)
         && let Some(session) = sessions.into_iter().next()
         && let Ok(turns) = turn::list(&session)
-        && let Some(turn) = turns.last().cloned()
+        && !turns.is_empty()
     {
         return Ok(ResolvedRef {
             session,
-            turn,
             offset_from_tip: 0,
         });
     }
@@ -550,14 +666,16 @@ fn resolve_session_ref(repo: &Rc<Repository>, input: &str) -> miette::Result<Res
     Err(miette::miette!("no session or turn matching '{input}'"))
 }
 
-fn revparse_oid(repo: &Repository, input: &str) -> miette::Result<Oid> {
-    let object = repo
-        .revparse_single(input)
+fn revparse_oid(repo: &Repository, input: &str) -> miette::Result<gix::ObjectId> {
+    let spec = repo
+        .rev_parse_single(input)
         .map_err(|e| miette::miette!("cannot resolve '{input}': {e}"))?;
-    let commit = object
+    let commit = spec
+        .object()
+        .map_err(|e| miette::miette!("cannot load '{input}': {e}"))?
         .peel_to_commit()
         .map_err(|e| miette::miette!("'{input}' does not resolve to a commit: {e}"))?;
-    Ok(Oid::from(commit.id()))
+    Ok(commit.id)
 }
 
 /// Parse "session-a~3" → ("session-a", 3), "session-a~2~1" → ("session-a", 3).
@@ -577,7 +695,7 @@ fn open_repo(workspace: Option<PathBuf>) -> miette::Result<Rc<Repository>> {
     let root = workspace
         .map_or_else(std::env::current_dir, Ok)
         .map_err(|e| miette::miette!("cannot determine cwd: {e}"))?;
-    let repo = Repository::open(&root).map_err(|e| miette::miette!("{e}"))?;
+    let repo = gix::open(&root).map_err(|e| miette::miette!("{e}"))?;
     Ok(Rc::new(repo))
 }
 
@@ -593,27 +711,18 @@ mod tests {
 
     #[test]
     fn parse_rewrite_pairs_accepts_amend_and_rebase_lines() {
-        // post-rewrite emits `old new` for amend and `old new [extra]` for rebase.
         let input = "\
             aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n\
             cccccccccccccccccccccccccccccccccccccccc dddddddddddddddddddddddddddddddddddddddd extra\n\
         ";
         let pairs = parse_rewrite_pairs(input.as_bytes()).unwrap();
         assert_eq!(pairs.len(), 2);
-        assert!(
-            pairs.contains_key(
-                &"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                    .parse::<Oid>()
-                    .unwrap()
-            )
-        );
-        assert!(
-            pairs.contains_key(
-                &"cccccccccccccccccccccccccccccccccccccccc"
-                    .parse::<Oid>()
-                    .unwrap()
-            )
-        );
+        assert!(pairs.contains_key(
+            &gix::ObjectId::from_hex(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap()
+        ));
+        assert!(pairs.contains_key(
+            &gix::ObjectId::from_hex(b"cccccccccccccccccccccccccccccccccccccccc").unwrap()
+        ));
     }
 
     #[test]

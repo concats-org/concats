@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     name = "concats",
+    version,
     about = "Concats \u{2013} git-native session history for coding agents"
 )]
 pub struct Cli {
@@ -15,7 +16,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Commands {
     /// Set up concats in the current repository: install hooks for every
-    /// detected agent at the project level.
+    /// detected agent at the project level and the git post-rewrite hook.
     Init {
         /// Project root (defaults to the enclosing git worktree).
         #[arg(short, long)]
@@ -24,32 +25,13 @@ pub enum Commands {
 
     /// Show the turn history of a session.
     Log {
-        /// Session ref (e.g. session-a, session-a~3, abc1234).
+        /// Session ref (e.g. session-a, session-a~3, abc1234, HEAD).
         #[arg(name = "ref")]
         session_ref: String,
 
         /// Show only the last N turns.
         #[arg(short = 'n', long)]
         count: Option<usize>,
-
-        /// Workspace root directory (defaults to current directory).
-        #[arg(short, long)]
-        workspace: Option<PathBuf>,
-    },
-
-    /// Restore the working tree to a session turn's snapshot.
-    Checkout {
-        /// Session ref (e.g. session-a, session-a~3, abc1234).
-        #[arg(name = "ref")]
-        session_ref: String,
-
-        /// Force checkout even if the worktree has uncommitted changes.
-        #[arg(short, long)]
-        force: bool,
-
-        /// Suppress human-readable output.
-        #[arg(short, long)]
-        quiet: bool,
 
         /// Workspace root directory (defaults to current directory).
         #[arg(short, long)]
@@ -67,10 +49,42 @@ pub enum Commands {
         workspace: Option<PathBuf>,
     },
 
+    /// Show, rebuild, or verify CAFE(S) review evidence for a session, commit, or range.
+    Evidence {
+        /// Session ID, commit, branch, or `base..head` range (defaults to HEAD).
+        #[arg(name = "ref")]
+        target: Option<String>,
+
+        /// Re-extract and update refs/agent/evidence/<session-id> from stored transcripts.
+        #[arg(long)]
+        rebuild: bool,
+
+        /// Diff base commit/ref used with --rebuild for branch/PR scope checks.
+        #[arg(long)]
+        base: Option<String>,
+
+        /// Check that every [step] citation exists in refs/agent/sessions/<session-id>
+        /// (quotes are checked when evidence is written).
+        #[arg(long)]
+        verify: bool,
+
+        /// Output PR-comment Markdown instead of plain text.
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
+
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+
+        /// Workspace root directory (defaults to current directory).
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+    },
+
     /// Rewrite session refs in response to a git post-rewrite hook.
     ///
-    /// Reads `<old> <new>` pairs from stdin and updates every affected session
-    /// and snapshot ref so their parent pointers stay live after rebases.
+    /// Reads `<old> <new>` pairs from stdin and updates every affected ref
+    /// so parent pointers stay live after rebases.
     #[command(hide = true)]
     Rewrite {
         /// Rewrite kind passed by git (`rebase` or `amend`).
@@ -86,10 +100,10 @@ pub enum Commands {
         /// The agent (claude, codex, cursor, windsurf, gemini, copilot, droid, amp, opencode).
         agent: String,
 
-        /// Hook event name (agent-specific). Optional for single-event agents like Codex.
+        /// Hook event name (agent-specific). Optional when the payload identifies the event.
         event: Option<String>,
 
-        /// JSON payload as CLI argument (used by Codex instead of stdin).
+        /// JSON payload as CLI argument instead of stdin.
         #[arg(long)]
         payload: Option<String>,
     },
