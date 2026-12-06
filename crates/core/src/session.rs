@@ -153,6 +153,56 @@ pub fn contains(session: &Session, oid: gix::ObjectId) -> Result<bool> {
     git::reachable_from(repo, tip.id, oid)
 }
 
+/// List the sessions whose refs can reach the given commit, newest first.
+///
+/// # Errors
+///
+/// Returns an error if session enumeration fails or a graph query fails.
+pub fn containing(repo: &Rc<gix::Repository>, oid: gix::ObjectId) -> Result<Vec<Session>> {
+    if repo.find_commit(oid).is_err() {
+        return Ok(Vec::new());
+    }
+
+    let mut sessions: Vec<(Session, OffsetDateTime, gix::ObjectId)> = Vec::new();
+    for session in list(repo)? {
+        if !contains(&session, oid)? {
+            continue;
+        }
+        let tip = resolve_tip(&session)?;
+        let modified_at = git::commit_time(tip.time().map_err(Error::git)?)?;
+        let tip_oid = tip.id;
+        drop(tip);
+
+        let mut index = sessions.len();
+        for (position, other) in sessions.iter().enumerate() {
+            if modified_at > other.1 {
+                index = position;
+                break;
+            }
+            if modified_at < other.1 {
+                continue;
+            }
+            if git::reachable_from(repo, tip_oid, other.2)? {
+                index = position;
+                break;
+            }
+            if git::reachable_from(repo, other.2, tip_oid)? {
+                continue;
+            }
+            if session.id.as_ref() > other.0.id.as_ref() {
+                index = position;
+                break;
+            }
+        }
+        sessions.insert(index, (session, modified_at, tip_oid));
+    }
+
+    Ok(sessions
+        .into_iter()
+        .map(|(session, _, _)| session)
+        .collect())
+}
+
 /// Create a new turn commit and advance the session ref.
 ///
 /// # Errors

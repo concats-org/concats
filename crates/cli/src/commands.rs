@@ -1,16 +1,17 @@
 use std::{
-    io,
+    collections::HashMap,
+    io::{self, BufRead},
     path::{Path, PathBuf},
     process::ExitCode,
     rc::Rc,
 };
 
 use concats_core::{
-    Repository,
+    Repository, rewrite,
     session::{self, Session},
     turn::{self, Turn, TurnEntryKind},
 };
-use concats_hooks::{InstallScope, all_agents, find_agent};
+use concats_hooks::{InstallScope, all_agents, find_agent, git_hook};
 
 use crate::cli::{Cli, Commands, HooksAction};
 
@@ -47,7 +48,11 @@ fn session_command(cli: Cli) -> miette::Result<()> {
             count,
             workspace,
         }) => run_log(&session_ref, count, workspace),
-        Some(Commands::Sessions { workspace }) => run_sessions_list(workspace),
+        Some(Commands::Sessions {
+            session_ref,
+            workspace,
+        }) => run_sessions_list(session_ref.as_deref(), workspace),
+        Some(Commands::Rewrite { kind, workspace }) => run_rewrite(kind.as_deref(), workspace),
         #[cfg(feature = "review")]
         Some(Commands::Review(_)) => unreachable!("handled in run"),
         None => {
@@ -125,7 +130,36 @@ fn run_init(path: Option<&Path>) -> miette::Result<()> {
         ));
     }
 
-    install_hooks(&detected, &InstallScope::Project { root }, &binary)
+    install_hooks(
+        &detected,
+        &InstallScope::Project { root: root.clone() },
+        &binary,
+    )?;
+    install_post_rewrite_hook(&root, &binary);
+    Ok(())
+}
+
+fn install_post_rewrite_hook(worktree_root: &Path, binary: &Path) {
+    let Ok(repo) = gix::discover(worktree_root) else {
+        eprintln!("warning: could not locate git directory for post-rewrite hook");
+        return;
+    };
+    // NOTE: For linked worktrees, repo.git_dir() returns .git/worktrees/<name>/,
+    // but git executes hooks from the common gitdir.
+    match git_hook::install(repo.common_dir(), binary) {
+        Ok(git_hook::HookStatus::Managed) => {
+            eprintln!("post-rewrite hook installed");
+        }
+        Ok(git_hook::HookStatus::Foreign) => {
+            eprintln!(
+                "warning: .git/hooks/post-rewrite exists and is not managed by concats;\n  \
+                 add `exec {} rewrite \"$@\"` to it so rebases update session refs",
+                binary.display()
+            );
+        }
+        Ok(git_hook::HookStatus::Missing) => {}
+        Err(error) => eprintln!("warning: failed to install post-rewrite hook: {error}"),
+    }
 }
 
 // NOTE: one function per `hooks` subcommand, like run_hooks_uninstall.
@@ -229,12 +263,22 @@ fn resolve_agent(name: &str) -> miette::Result<HookAgent> {
     })
 }
 
-fn run_sessions_list(workspace: Option<PathBuf>) -> miette::Result<()> {
+fn run_sessions_list(filter_ref: Option<&str>, workspace: Option<PathBuf>) -> miette::Result<()> {
     let repo = open_repo(workspace)?;
-    let sessions = session::list(&repo).map_err(|e| miette::miette!("{e}"))?;
+    let sessions = match filter_ref {
+        Some(input) => {
+            let oid = revparse_oid(&repo, input)?;
+            session::containing(&repo, oid).map_err(|e| miette::miette!("{e}"))?
+        }
+        None => session::list(&repo).map_err(|e| miette::miette!("{e}"))?,
+    };
 
     if sessions.is_empty() {
-        println!("no sessions");
+        if filter_ref.is_some() {
+            println!("no sessions reaching the given ref");
+        } else {
+            println!("no sessions");
+        }
         return Ok(());
     }
 
@@ -263,6 +307,56 @@ push a session with git:
     );
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// concats rewrite (post-rewrite hook)
+// ---------------------------------------------------------------------------
+
+fn run_rewrite(_kind: Option<&str>, workspace: Option<PathBuf>) -> miette::Result<()> {
+    let rewrites = parse_rewrite_pairs(io::stdin().lock())?;
+    if rewrites.is_empty() {
+        return Ok(());
+    }
+
+    let repo = open_repo(workspace)?;
+    let report = rewrite::apply(&repo, &rewrites).map_err(|e| miette::miette!("{e}"))?;
+
+    for update in &report.sessions {
+        eprintln!(
+            "rewrote {} ({} -> {})",
+            update.name,
+            update.old_tip.to_hex_with_len(7),
+            update.new_tip.to_hex_with_len(7),
+        );
+    }
+    for dropped in &report.dropped_anchors {
+        eprintln!(
+            "warning: turn {} still anchors on orphaned commit {}",
+            dropped.turn.to_hex_with_len(7),
+            dropped.parent.to_hex_with_len(7),
+        );
+    }
+    Ok(())
+}
+
+fn parse_rewrite_pairs<R: BufRead>(
+    reader: R,
+) -> miette::Result<HashMap<gix::ObjectId, gix::ObjectId>> {
+    let mut pairs = HashMap::new();
+    for line in reader.lines() {
+        let line = line.map_err(|e| miette::miette!("failed to read post-rewrite stdin: {e}"))?;
+        let mut parts = line.split_whitespace();
+        let (Some(old), Some(new)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let old_oid = gix::ObjectId::from_hex(old.as_bytes())
+            .map_err(|e| miette::miette!("invalid old OID '{old}': {e}"))?;
+        let new_oid = gix::ObjectId::from_hex(new.as_bytes())
+            .map_err(|e| miette::miette!("invalid new OID '{new}': {e}"))?;
+        pairs.insert(old_oid, new_oid);
+    }
+    Ok(pairs)
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +466,31 @@ fn resolve_session_ref(repo: &Rc<Repository>, input: &str) -> miette::Result<Res
         }
     }
 
+    if let Ok(oid) = revparse_oid(repo, input)
+        && let Ok(sessions) = session::containing(repo, oid)
+        && let Some(session) = sessions.into_iter().next()
+        && let Ok(turns) = turn::list(&session)
+        && !turns.is_empty()
+    {
+        return Ok(ResolvedRef {
+            session,
+            offset_from_tip: 0,
+        });
+    }
+
     Err(miette::miette!("no session or turn matching '{input}'"))
+}
+
+fn revparse_oid(repo: &Repository, input: &str) -> miette::Result<gix::ObjectId> {
+    let spec = repo
+        .rev_parse_single(input)
+        .map_err(|e| miette::miette!("cannot resolve '{input}': {e}"))?;
+    let commit = spec
+        .object()
+        .map_err(|e| miette::miette!("cannot load '{input}': {e}"))?
+        .peel_to_commit()
+        .map_err(|e| miette::miette!("'{input}' does not resolve to a commit: {e}"))?;
+    Ok(commit.id)
 }
 
 /// Parse "session-a~3" → ("session-a", 3), "session-a~2~1" → ("session-a", 3).
@@ -406,5 +524,36 @@ mod tests {
     #[test]
     fn resolve_agent_uses_registry_case_insensitively() {
         assert_eq!(resolve_agent("ClAuDe").unwrap().name(), "claude");
+    }
+
+    #[test]
+    fn parse_rewrite_pairs_accepts_amend_and_rebase_lines() {
+        let input = "\
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n\
+            cccccccccccccccccccccccccccccccccccccccc dddddddddddddddddddddddddddddddddddddddd extra\n\
+        ";
+        let pairs = parse_rewrite_pairs(input.as_bytes()).unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert!(pairs.contains_key(
+            &gix::ObjectId::from_hex(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap()
+        ));
+        assert!(pairs.contains_key(
+            &gix::ObjectId::from_hex(b"cccccccccccccccccccccccccccccccccccccccc").unwrap()
+        ));
+    }
+
+    #[test]
+    fn parse_rewrite_pairs_ignores_blank_and_incomplete_lines() {
+        let input = "\n   \nonlyone\n\
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n\
+            ";
+        let pairs = parse_rewrite_pairs(input.as_bytes()).unwrap();
+        assert_eq!(pairs.len(), 1);
+    }
+
+    #[test]
+    fn parse_rewrite_pairs_rejects_malformed_oids() {
+        let input = "not-an-oid also-not-an-oid\n";
+        assert!(parse_rewrite_pairs(input.as_bytes()).is_err());
     }
 }

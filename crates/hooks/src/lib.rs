@@ -117,6 +117,7 @@ pub mod copilot;
 pub mod cursor;
 pub mod droid;
 pub mod gemini;
+pub mod git_hook;
 pub mod handler;
 pub mod json_config;
 pub mod opencode;

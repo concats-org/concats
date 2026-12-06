@@ -16,7 +16,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Commands {
     /// Set up concats in the current repository: install hooks for every
-    /// detected agent at the project level.
+    /// detected agent at the project level and the git post-rewrite hook.
     Init {
         /// Project root (defaults to the enclosing git worktree).
         #[arg(short, long)]
@@ -25,7 +25,7 @@ pub enum Commands {
 
     /// Show the turn history of a session.
     Log {
-        /// Session ref (e.g. session-a, session-a~3, abc1234).
+        /// Session ref (e.g. session-a, session-a~3, abc1234, HEAD).
         #[arg(name = "ref")]
         session_ref: String,
 
@@ -38,8 +38,26 @@ pub enum Commands {
         workspace: Option<PathBuf>,
     },
 
-    /// List recorded sessions.
+    /// List recorded sessions. With a ref, list sessions reaching that ref.
     Sessions {
+        /// Optional commit, branch, tag, or HEAD-ish to filter by.
+        #[arg(name = "ref")]
+        session_ref: Option<String>,
+
+        /// Workspace root directory (defaults to current directory).
+        #[arg(short, long)]
+        workspace: Option<PathBuf>,
+    },
+
+    /// Rewrite session refs in response to a git post-rewrite hook.
+    ///
+    /// Reads `<old> <new>` pairs from stdin and updates every affected ref
+    /// so parent pointers stay live after rebases.
+    #[command(hide = true)]
+    Rewrite {
+        /// Rewrite kind passed by git (`rebase` or `amend`).
+        kind: Option<String>,
+
         /// Workspace root directory (defaults to current directory).
         #[arg(short, long)]
         workspace: Option<PathBuf>,
